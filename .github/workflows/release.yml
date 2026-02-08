@@ -34,28 +34,28 @@ jobs:
           path: desktop/wix/Insomniac-Panda-GBC-Emu-Windows-x64.msi
 
   build-macos:
-    runs-on: macos-latest
     strategy:
       matrix:
         include:
-          - target: x86_64-apple-darwin
+          - runner: macos-13
+            target: x86_64-apple-darwin
             arch: x86_64
-          - target: aarch64-apple-darwin
+          - runner: macos-latest
+            target: aarch64-apple-darwin
             arch: arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
 
       - name: Install SDL2
         run: brew install sdl2
 
       - name: Build release binary
-        run: cargo build --package gbc-desktop --release --target ${{ matrix.target }}
+        run: cargo build --package gbc-desktop --release
 
       - name: Create app bundle
         run: |
@@ -65,7 +65,7 @@ jobs:
           mkdir -p "${APP_DIR}/Contents/MacOS"
           mkdir -p "${APP_DIR}/Contents/Resources"
 
-          cp target/${{ matrix.target }}/release/gbc-desktop "${APP_DIR}/Contents/MacOS/"
+          cp target/release/gbc-desktop "${APP_DIR}/Contents/MacOS/"
           cp desktop/macos/Info.plist "${APP_DIR}/Contents/"
 
           # Make binary executable

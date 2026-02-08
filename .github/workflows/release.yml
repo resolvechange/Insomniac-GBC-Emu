@@ -35,15 +35,14 @@ jobs:
 
   build-macos:
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - runner: macos-13
-            target: x86_64-apple-darwin
-            arch: x86_64
-          - runner: macos-latest
-            target: aarch64-apple-darwin
+          - runner: macos-14
             arch: arm64
     runs-on: ${{ matrix.runner }}
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -51,8 +50,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install SDL2
-        run: brew install sdl2
+      - name: Install dependencies
+        run: brew install sdl2 cmake
 
       - name: Build release binary
         run: cargo build --package gbc-desktop --release
@@ -140,7 +139,6 @@ jobs:
         with:
           files: |
             artifacts/windows-msi/*.msi
-            artifacts/macos-x86_64/*.dmg
             artifacts/macos-arm64/*.dmg
             artifacts/linux-x64/*.tar.gz
           generate_release_notes: true

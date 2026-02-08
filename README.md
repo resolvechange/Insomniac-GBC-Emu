@@ -20,8 +20,7 @@ Get the latest release for your platform from the [Releases page](https://github
 | Platform | File |
 |----------|------|
 | Windows | `Insomniac-Panda-GBC-Emu-Windows-x64.msi` |
-| macOS (Apple Silicon) | `Insomniac-Panda-GBC-Emu-macOS-arm64.dmg` |
-| macOS (Intel) | `Insomniac-Panda-GBC-Emu-macOS-x86_64.dmg` |
+| macOS (Apple Silicon M1/M2/M3) | `Insomniac-Panda-GBC-Emu-macOS-arm64.dmg` |
 | Linux | `Insomniac-Panda-GBC-Emu-Linux-x64.tar.gz` |
 
 ## Installation
@@ -32,11 +31,9 @@ Get the latest release for your platform from the [Releases page](https://github
 2. Double-click to install
 3. Launch from Start Menu
 
-### macOS
+### macOS (Apple Silicon)
 
-1. Download the `.dmg` for your Mac:
-   - **Apple Silicon (M1/M2/M3):** `...-arm64.dmg`
-   - **Intel:** `...-x86_64.dmg`
+1. Download `Insomniac-Panda-GBC-Emu-macOS-arm64.dmg`
 2. Open the DMG file
 3. Drag the app to your Applications folder
 4. **First launch only:** Right-click the app → select "Open"

@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <item
+        android:id="@+id/action_game_library"
+        android:icon="@android:drawable/ic_menu_gallery"
+        android:title="@string/action_game_library"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_open_rom"
+        android:icon="@android:drawable/ic_menu_add"
+        android:title="@string/action_open_rom"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_save_state"
+        android:icon="@android:drawable/ic_menu_save"
+        android:title="@string/action_save_state"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_load_state"
+        android:icon="@android:drawable/ic_menu_upload"
+        android:title="@string/action_load_state"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_link_cable"
+        android:icon="@android:drawable/ic_menu_share"
+        android:title="@string/action_link_cable"
+        app:showAsAction="never" />
+
+    <!-- Chromecast disabled - no credentials configured
+    <item
+        android:id="@+id/media_route_menu_item"
+        android:title="@string/action_cast"
+        app:actionProviderClass="androidx.mediarouter.app.MediaRouteActionProvider"
+        app:showAsAction="always" />
+    -->
+
+    <item
+        android:id="@+id/action_settings"
+        android:icon="@android:drawable/ic_menu_preferences"
+        android:title="@string/action_settings"
+        app:showAsAction="never" />
+
+</menu>

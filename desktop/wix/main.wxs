@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Insomniac Panda GBC Emulator - Windows Installer (WiX v4+)
+
+  Build with: wix build -o gbc-desktop.msi main.wxs -d ExeDir=..\..\target\release
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+    <Package Name="Insomniac Panda GBC Emu"
+             Manufacturer="Insomniac Panda"
+             Version="1.4.0"
+             UpgradeCode="A1B2C3D4-E5F6-7890-ABCD-EF1234567890"
+             Scope="perUser">
+
+        <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+
+        <Media Id="1" Cabinet="app.cab" EmbedCab="yes" />
+
+        <!-- Icon for Add/Remove Programs -->
+        <Icon Id="ProductIcon" SourceFile="$(var.ExeDir)\gbc-desktop.exe" />
+        <Property Id="ARPPRODUCTICON" Value="ProductIcon" />
+        <Property Id="ARPHELPLINK" Value="https://github.com/insomniacpanda/gbc-emu" />
+
+        <!-- Installation directory structure -->
+        <StandardDirectory Id="LocalAppDataFolder">
+            <Directory Id="INSTALLFOLDER" Name="Insomniac Panda GBC Emu">
+
+                <!-- Main executable -->
+                <Component Id="MainExecutable" Guid="B2C3D4E5-F6A7-8901-BCDE-F12345678901">
+                    <File Id="GbcDesktopExe"
+                          Name="gbc-desktop.exe"
+                          Source="$(var.ExeDir)\gbc-desktop.exe"
+                          KeyPath="yes" />
+                </Component>
+
+                <!-- File Associations -->
+                <Component Id="FileAssociations" Guid="D4E5F6A7-B8C9-0123-DEFA-234567890123">
+                    <RegistryValue Root="HKCU"
+                                   Key="Software\Classes\.gb"
+                                   Value="InsomniacPanda.GBCEmu.ROM"
+                                   Type="string"
+                                   KeyPath="yes" />
+
+                    <RegistryValue Root="HKCU"
+                                   Key="Software\Classes\.gbc"
+                                   Value="InsomniacPanda.GBCEmu.ROM"
+                                   Type="string" />
+
+                    <RegistryValue Root="HKCU"
+                                   Key="Software\Classes\InsomniacPanda.GBCEmu.ROM"
+                                   Value="Game Boy ROM"
+                                   Type="string" />
+
+                    <RegistryValue Root="HKCU"
+                                   Key="Software\Classes\InsomniacPanda.GBCEmu.ROM\shell\open\command"
+                                   Value="&quot;[INSTALLFOLDER]gbc-desktop.exe&quot; &quot;%1&quot;"
+                                   Type="string" />
+
+                    <RegistryValue Root="HKCU"
+                                   Key="Software\Classes\InsomniacPanda.GBCEmu.ROM\DefaultIcon"
+                                   Value="[INSTALLFOLDER]gbc-desktop.exe,0"
+                                   Type="string" />
+                </Component>
+            </Directory>
+        </StandardDirectory>
+
+        <!-- Start Menu shortcuts -->
+        <StandardDirectory Id="ProgramMenuFolder">
+            <Directory Id="ApplicationProgramsFolder" Name="Insomniac Panda GBC Emu">
+                <Component Id="StartMenuShortcut" Guid="E5F6A7B8-C9D0-1234-EFAB-345678901234">
+                    <Shortcut Id="ApplicationStartMenuShortcut"
+                              Name="Insomniac Panda GBC Emu"
+                              Description="Game Boy Color Emulator"
+                              Target="[INSTALLFOLDER]gbc-desktop.exe"
+                              WorkingDirectory="INSTALLFOLDER" />
+
+                    <RemoveFolder Id="CleanUpShortCut" On="uninstall" />
+
+                    <RegistryValue Root="HKCU"
+                                   Key="Software\InsomniacPanda\GBCEmu"
+                                   Name="installed"
+                                   Type="integer"
+                                   Value="1"
+                                   KeyPath="yes" />
+                </Component>
+            </Directory>
+        </StandardDirectory>
+
+        <!-- Desktop shortcut -->
+        <StandardDirectory Id="DesktopFolder">
+            <Component Id="DesktopShortcut" Guid="F6A7B8C9-D0E1-2345-FABC-456789012345">
+                <Shortcut Id="DesktopApplicationShortcut"
+                          Name="Insomniac Panda GBC Emu"
+                          Description="Game Boy Color Emulator"
+                          Target="[INSTALLFOLDER]gbc-desktop.exe"
+                          WorkingDirectory="INSTALLFOLDER" />
+
+                <RegistryValue Root="HKCU"
+                               Key="Software\InsomniacPanda\GBCEmu"
+                               Name="desktopShortcut"
+                               Type="integer"
+                               Value="1"
+                               KeyPath="yes" />
+            </Component>
+        </StandardDirectory>
+
+        <!-- Feature definition -->
+        <Feature Id="MainApplication" Title="GBC Emulator" Level="1">
+            <ComponentRef Id="MainExecutable" />
+            <ComponentRef Id="FileAssociations" />
+            <ComponentRef Id="StartMenuShortcut" />
+            <ComponentRef Id="DesktopShortcut" />
+        </Feature>
+
+    </Package>
+</Wix>

@@ -1,0 +1,696 @@
+//! Firebase Relay for Link Cable
+//!
+//! Uses Firebase Realtime Database as a relay server for link cable connections.
+//! This allows connections through firewalls without any user configuration.
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+
+use gbc_core::link::{LinkAdapter, LinkState};
+
+/// Firebase configuration
+#[derive(Clone, Debug)]
+pub struct FirebaseConfig {
+    /// Firebase project ID
+    pub project_id: String,
+    /// Firebase database URL (e.g., "https://your-project.firebaseio.com")
+    pub database_url: String,
+    /// Optional API key (for authenticated access)
+    #[allow(dead_code)]
+    pub api_key: Option<String>,
+}
+
+impl FirebaseConfig {
+    /// Create config from project ID (uses default database URL format)
+    pub fn from_project_id(project_id: &str) -> Self {
+        Self {
+            project_id: project_id.to_string(),
+            database_url: format!("https://{}-default-rtdb.firebaseio.com", project_id),
+            api_key: None,
+        }
+    }
+
+    /// Create config with explicit database URL
+    pub fn new(project_id: &str, database_url: &str) -> Self {
+        Self {
+            project_id: project_id.to_string(),
+            database_url: database_url.to_string(),
+            api_key: None,
+        }
+    }
+
+    /// Set API key for authenticated access
+    #[allow(dead_code)]
+    pub fn with_api_key(mut self, api_key: &str) -> Self {
+        self.api_key = Some(api_key.to_string());
+        self
+    }
+}
+
+impl Default for FirebaseConfig {
+    fn default() -> Self {
+        // Pre-configured Firebase project for GBC emulator multiplayer
+        Self::from_project_id("gbc-emu")
+    }
+}
+
+/// Room data stored in Firebase
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RoomData {
+    /// Host player name
+    host_name: String,
+    /// Guest player name (if joined)
+    guest_name: Option<String>,
+    /// Game hash for compatibility check
+    game_hash: u32,
+    /// Room creation timestamp
+    created_at: u64,
+    /// Last activity timestamp
+    last_activity: u64,
+}
+
+/// Message in the relay queue
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RelayMessage {
+    /// Sequence number
+    seq: u32,
+    /// The byte being transferred
+    data: u8,
+    /// Sender ("host" or "guest")
+    from: String,
+    /// Timestamp
+    timestamp: u64,
+}
+
+/// Commands sent to the relay worker thread
+#[derive(Debug)]
+#[allow(dead_code)]
+enum RelayCommand {
+    /// Send a byte to the peer
+    SendByte(u8),
+    /// Send a ping
+    Ping,
+    /// Disconnect
+    Disconnect,
+    /// Shutdown the thread
+    Shutdown,
+}
+
+/// Events received from the relay worker thread
+#[derive(Debug)]
+enum RelayEvent {
+    /// Room created successfully
+    RoomCreated(String),
+    /// Joined room successfully
+    Joined { peer_name: String },
+    /// Peer joined our room
+    PeerJoined { peer_name: String },
+    /// Received a byte from peer
+    ReceivedByte(u8),
+    /// Peer disconnected
+    PeerDisconnected,
+    /// Error occurred
+    Error(String),
+    /// Latency update
+    LatencyUpdate(u32),
+}
+
+/// Firebase Relay Link Adapter
+pub struct FirebaseRelay {
+    /// Firebase configuration
+    config: FirebaseConfig,
+    /// Current connection state
+    state: LinkState,
+    /// Current room code
+    room_code: Option<String>,
+    /// Whether we are the host
+    is_host: bool,
+    /// Player name
+    player_name: String,
+    /// Peer player name
+    peer_name: Option<String>,
+    /// Game hash for compatibility
+    game_hash: u32,
+    /// Command sender to worker thread
+    cmd_tx: Option<Sender<RelayCommand>>,
+    /// Event receiver from worker thread
+    event_rx: Option<Receiver<RelayEvent>>,
+    /// Worker thread handle
+    thread_handle: Option<JoinHandle<()>>,
+    /// Shutdown flag
+    shutdown_flag: Arc<AtomicBool>,
+    /// Incoming bytes queue
+    incoming_bytes: Vec<u8>,
+    /// Transfer pending flag
+    transfer_pending: bool,
+    /// Current latency
+    latency_ms: Option<u32>,
+    /// Last error message
+    last_error: Option<String>,
+}
+
+impl Default for FirebaseRelay {
+    fn default() -> Self {
+        Self::new(FirebaseConfig::default())
+    }
+}
+
+impl FirebaseRelay {
+    /// Create a new Firebase relay with the given configuration
+    pub fn new(config: FirebaseConfig) -> Self {
+        Self {
+            config,
+            state: LinkState::Disconnected,
+            room_code: None,
+            is_host: false,
+            player_name: "Player".to_string(),
+            peer_name: None,
+            game_hash: 0,
+            cmd_tx: None,
+            event_rx: None,
+            thread_handle: None,
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            incoming_bytes: Vec::new(),
+            transfer_pending: false,
+            latency_ms: None,
+            last_error: None,
+        }
+    }
+
+    /// Get the last error message, if any
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Clear the last error
+    pub fn clear_error(&mut self) {
+        self.last_error = None;
+    }
+
+    /// Set the Firebase configuration
+    pub fn set_config(&mut self, config: FirebaseConfig) {
+        self.config = config;
+    }
+
+    /// Get the current Firebase configuration
+    #[allow(dead_code)]
+    pub fn config(&self) -> &FirebaseConfig {
+        &self.config
+    }
+
+    /// Check if Firebase is configured
+    pub fn is_configured(&self) -> bool {
+        !self.config.project_id.is_empty() && !self.config.database_url.is_empty()
+    }
+
+    /// Set player name
+    pub fn set_player_name(&mut self, name: &str) {
+        self.player_name = name.to_string();
+    }
+
+    /// Set game hash for compatibility checking
+    pub fn set_game_hash(&mut self, hash: u32) {
+        self.game_hash = hash;
+    }
+
+    /// Get current room code
+    pub fn room_code(&self) -> Option<&str> {
+        self.room_code.as_deref()
+    }
+
+    /// Check if we are the host
+    pub fn is_host(&self) -> bool {
+        self.is_host
+    }
+
+    /// Generate a random room code
+    fn generate_room_code() -> String {
+        let mut rng = rand::thread_rng();
+        let chars: Vec<char> = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".chars().collect();
+        (0..6).map(|_| chars[rng.gen_range(0..chars.len())]).collect()
+    }
+
+    /// Create a new room and start hosting
+    pub fn create_room(&mut self) -> Result<String, String> {
+        if !self.is_configured() {
+            return Err("Firebase not configured".to_string());
+        }
+
+        // Auto-clear error state
+        if self.state == LinkState::Error {
+            self.disconnect();
+        }
+
+        if self.state != LinkState::Disconnected {
+            let state_desc = match self.state {
+                LinkState::Connecting => "currently connecting",
+                LinkState::Connected => "already connected",
+                LinkState::Transferring => "currently transferring",
+                LinkState::Error | LinkState::Disconnected => unreachable!(),
+            };
+            return Err(format!("Cannot create room: {}", state_desc));
+        }
+
+        let room_code = Self::generate_room_code();
+        self.room_code = Some(room_code.clone());
+        self.is_host = true;
+        self.state = LinkState::Connecting;
+
+        self.start_worker(true, room_code.clone())?;
+
+        Ok(room_code)
+    }
+
+    /// Join an existing room
+    pub fn join_room(&mut self, room_code: &str) -> Result<(), String> {
+        if !self.is_configured() {
+            return Err("Firebase not configured".to_string());
+        }
+
+        // Auto-clear error state
+        if self.state == LinkState::Error {
+            self.disconnect();
+        }
+
+        if self.state != LinkState::Disconnected {
+            let state_desc = match self.state {
+                LinkState::Connecting => "currently connecting",
+                LinkState::Connected => "already connected",
+                LinkState::Transferring => "currently transferring",
+                LinkState::Error | LinkState::Disconnected => unreachable!(),
+            };
+            return Err(format!("Cannot join room: {}", state_desc));
+        }
+
+        let room_code = room_code.to_uppercase().trim().to_string();
+        if room_code.len() != 6 {
+            return Err("Room code must be 6 characters".to_string());
+        }
+
+        self.room_code = Some(room_code.clone());
+        self.is_host = false;
+        self.state = LinkState::Connecting;
+
+        self.start_worker(false, room_code)?;
+
+        Ok(())
+    }
+
+    /// Start the worker thread
+    fn start_worker(&mut self, is_host: bool, room_code: String) -> Result<(), String> {
+        self.shutdown_flag.store(false, Ordering::SeqCst);
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+
+        let config = self.config.clone();
+        let player_name = self.player_name.clone();
+        let game_hash = self.game_hash;
+        let shutdown_flag = Arc::clone(&self.shutdown_flag);
+
+        let handle = thread::spawn(move || {
+            run_relay_worker(
+                config,
+                room_code,
+                is_host,
+                player_name,
+                game_hash,
+                cmd_rx,
+                event_tx,
+                shutdown_flag,
+            );
+        });
+
+        self.cmd_tx = Some(cmd_tx);
+        self.event_rx = Some(event_rx);
+        self.thread_handle = Some(handle);
+
+        Ok(())
+    }
+
+    /// Process pending events from worker thread
+    fn process_events(&mut self) {
+        let events: Vec<RelayEvent> = if let Some(ref rx) = self.event_rx {
+            let mut collected = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                collected.push(event);
+            }
+            collected
+        } else {
+            return;
+        };
+
+        for event in events {
+            match event {
+                RelayEvent::RoomCreated(code) => {
+                    self.room_code = Some(code);
+                    // Still waiting for peer
+                }
+                RelayEvent::Joined { peer_name } => {
+                    self.state = LinkState::Connected;
+                    self.peer_name = Some(peer_name);
+                }
+                RelayEvent::PeerJoined { peer_name } => {
+                    self.state = LinkState::Connected;
+                    self.peer_name = Some(peer_name);
+                }
+                RelayEvent::ReceivedByte(byte) => {
+                    self.incoming_bytes.push(byte);
+                    self.transfer_pending = false;
+                }
+                RelayEvent::PeerDisconnected => {
+                    self.state = LinkState::Disconnected;
+                    self.peer_name = None;
+                    self.cleanup();
+                }
+                RelayEvent::Error(msg) => {
+                    log::error!("Relay error: {}", msg);
+                    self.last_error = Some(msg);
+                    self.state = LinkState::Error;
+                    self.cleanup();
+                }
+                RelayEvent::LatencyUpdate(ms) => {
+                    self.latency_ms = Some(ms);
+                }
+            }
+        }
+    }
+
+    /// Clean up resources
+    fn cleanup(&mut self) {
+        self.cmd_tx = None;
+        self.event_rx = None;
+        self.incoming_bytes.clear();
+        self.transfer_pending = false;
+    }
+}
+
+impl LinkAdapter for FirebaseRelay {
+    fn state(&self) -> LinkState {
+        self.state
+    }
+
+    fn poll_incoming(&mut self) -> Option<u8> {
+        if self.incoming_bytes.is_empty() {
+            None
+        } else {
+            Some(self.incoming_bytes.remove(0))
+        }
+    }
+
+    fn send_byte(&mut self, byte: u8) {
+        if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.send(RelayCommand::SendByte(byte));
+            self.transfer_pending = true;
+        }
+    }
+
+    fn is_transfer_pending(&self) -> bool {
+        self.transfer_pending
+    }
+
+    fn tick(&mut self) {
+        self.process_events();
+    }
+
+    fn disconnect(&mut self) {
+        if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.send(RelayCommand::Shutdown);
+        }
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        self.state = LinkState::Disconnected;
+        self.cleanup();
+
+        if let Some(handle) = self.thread_handle.take() {
+            let _ = handle.join();
+        }
+
+        self.room_code = None;
+        self.peer_name = None;
+    }
+
+    fn latency_ms(&self) -> Option<u32> {
+        self.latency_ms
+    }
+
+    fn peer_name(&self) -> Option<&str> {
+        self.peer_name.as_deref()
+    }
+}
+
+impl Drop for FirebaseRelay {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
+/// Worker thread that handles Firebase communication
+fn run_relay_worker(
+    config: FirebaseConfig,
+    room_code: String,
+    is_host: bool,
+    player_name: String,
+    game_hash: u32,
+    cmd_rx: Receiver<RelayCommand>,
+    event_tx: Sender<RelayEvent>,
+    shutdown_flag: Arc<AtomicBool>,
+) {
+    let client = match ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        agent => agent,
+    };
+
+    let base_url = format!("{}/rooms/{}", config.database_url, room_code);
+
+    // Sequence counter for messages
+    let mut send_seq: u32 = 0;
+    let mut recv_seq: u32 = 0;
+    let mut last_poll = Instant::now();
+    let mut last_heartbeat = Instant::now();
+    let mut connected = false;
+
+    let role = if is_host { "host" } else { "guest" };
+    let peer_role = if is_host { "guest" } else { "host" };
+
+    // Initial setup based on role
+    if is_host {
+        // Create the room
+        let room_data = RoomData {
+            host_name: player_name.clone(),
+            guest_name: None,
+            game_hash,
+            created_at: current_timestamp(),
+            last_activity: current_timestamp(),
+        };
+
+        let url = format!("{}/info.json", base_url);
+        match client.put(&url).send_json(&room_data) {
+            Ok(_) => {
+                let _ = event_tx.send(RelayEvent::RoomCreated(room_code.clone()));
+            }
+            Err(e) => {
+                let _ = event_tx.send(RelayEvent::Error(format!("Failed to create room: {}", e)));
+                return;
+            }
+        }
+    } else {
+        // Join existing room
+        let url = format!("{}/info.json", base_url);
+        match client.get(&url).call() {
+            Ok(response) => {
+                match response.into_json::<Option<RoomData>>() {
+                    Ok(Some(room_data)) => {
+                        // Check game hash compatibility
+                        if room_data.game_hash != game_hash && game_hash != 0 && room_data.game_hash != 0 {
+                            let _ = event_tx.send(RelayEvent::Error(
+                                "Game mismatch - both players must load the same game".to_string()
+                            ));
+                            return;
+                        }
+
+                        // Update room with guest info
+                        let updated = RoomData {
+                            guest_name: Some(player_name.clone()),
+                            last_activity: current_timestamp(),
+                            ..room_data.clone()
+                        };
+
+                        let url = format!("{}/info.json", base_url);
+                        if let Err(e) = client.put(&url).send_json(&updated) {
+                            let _ = event_tx.send(RelayEvent::Error(format!("Failed to join room: {}", e)));
+                            return;
+                        }
+
+                        connected = true;
+                        let _ = event_tx.send(RelayEvent::Joined {
+                            peer_name: room_data.host_name,
+                        });
+                    }
+                    Ok(None) => {
+                        let _ = event_tx.send(RelayEvent::Error("Room not found".to_string()));
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = event_tx.send(RelayEvent::Error(format!("Invalid room data: {}", e)));
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = event_tx.send(RelayEvent::Error(format!("Failed to find room: {}", e)));
+                return;
+            }
+        }
+    }
+
+    // Main loop
+    loop {
+        if shutdown_flag.load(Ordering::SeqCst) {
+            break;
+        }
+
+        // Process commands
+        match cmd_rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(RelayCommand::SendByte(byte)) => {
+                send_seq += 1;
+                let msg = RelayMessage {
+                    seq: send_seq,
+                    data: byte,
+                    from: role.to_string(),
+                    timestamp: current_timestamp(),
+                };
+
+                let url = format!("{}/messages/{}/{}.json", base_url, role, send_seq);
+                if let Err(e) = client.put(&url).send_json(&msg) {
+                    log::warn!("Failed to send byte: {}", e);
+                }
+            }
+            Ok(RelayCommand::Ping) => {
+                // Ping is handled via heartbeat
+            }
+            Ok(RelayCommand::Disconnect) | Ok(RelayCommand::Shutdown) => {
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Continue
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break;
+            }
+        }
+
+        // Poll for updates every 16ms (~60fps)
+        if last_poll.elapsed() >= Duration::from_millis(16) {
+            last_poll = Instant::now();
+
+            // If host, check if guest joined
+            if is_host && !connected {
+                let url = format!("{}/info.json", base_url);
+                if let Ok(response) = client.get(&url).call() {
+                    if let Ok(Some(room_data)) = response.into_json::<Option<RoomData>>() {
+                        if let Some(guest_name) = room_data.guest_name {
+                            connected = true;
+                            let _ = event_tx.send(RelayEvent::PeerJoined { peer_name: guest_name });
+                        }
+                    }
+                }
+            }
+
+            // Check for incoming messages
+            if connected {
+                let url = format!("{}/messages/{}.json?orderBy=\"seq\"&startAt={}",
+                    base_url, peer_role, recv_seq + 1);
+
+                if let Ok(response) = client.get(&url).call() {
+                    if let Ok(Some(messages)) = response.into_json::<Option<std::collections::HashMap<String, RelayMessage>>>() {
+                        let mut sorted: Vec<_> = messages.values().collect();
+                        sorted.sort_by_key(|m| m.seq);
+
+                        for msg in sorted {
+                            if msg.seq > recv_seq {
+                                recv_seq = msg.seq;
+                                let _ = event_tx.send(RelayEvent::ReceivedByte(msg.data));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Heartbeat every 5 seconds
+        if last_heartbeat.elapsed() >= Duration::from_secs(5) {
+            last_heartbeat = Instant::now();
+
+            let url = format!("{}/heartbeat/{}.json", base_url, role);
+            let timestamp = current_timestamp();
+            let _ = client.put(&url).send_json(&timestamp);
+
+            // Check peer heartbeat
+            if connected {
+                let url = format!("{}/heartbeat/{}.json", base_url, peer_role);
+                if let Ok(response) = client.get(&url).call() {
+                    if let Ok(Some(peer_timestamp)) = response.into_json::<Option<u64>>() {
+                        let now = current_timestamp();
+                        if now.saturating_sub(peer_timestamp) > 15000 {
+                            // Peer hasn't sent heartbeat in 15 seconds
+                            let _ = event_tx.send(RelayEvent::PeerDisconnected);
+                            break;
+                        }
+                        // Calculate approximate latency (very rough)
+                        let latency = ((now.saturating_sub(peer_timestamp)) / 2) as u32;
+                        let _ = event_tx.send(RelayEvent::LatencyUpdate(latency.min(999)));
+                    }
+                }
+            }
+        }
+    }
+
+    // Cleanup: delete our data from the room
+    if is_host {
+        // Host deletes the entire room
+        let url = format!("{}.json", base_url);
+        let _ = client.delete(&url).call();
+    } else {
+        // Guest just removes their presence
+        let url = format!("{}/info/guest_name.json", base_url);
+        let _ = client.delete(&url).call();
+    }
+}
+
+/// Get current timestamp in milliseconds
+fn current_timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_room_code_generation() {
+        let code = FirebaseRelay::generate_room_code();
+        assert_eq!(code.len(), 6);
+        // Should only contain allowed characters
+        for c in code.chars() {
+            assert!("ABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains(c));
+        }
+    }
+
+    #[test]
+    fn test_config_from_project_id() {
+        let config = FirebaseConfig::from_project_id("my-project");
+        assert_eq!(config.project_id, "my-project");
+        assert_eq!(config.database_url, "https://my-project-default-rtdb.firebaseio.com");
+    }
+}

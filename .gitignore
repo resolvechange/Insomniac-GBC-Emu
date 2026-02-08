@@ -1,0 +1,25 @@
+# Rust build artifacts
+target/
+
+# Android build artifacts
+/android/.gradle/
+/android/app/build/
+/android/build/
+/android/local.properties
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Firebase (if any local config)
+.firebase/
+
+# Editor backups
+*~
+*.swp
+*.swo

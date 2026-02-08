@@ -1,0 +1,62 @@
+[package]
+name = "gbc-desktop"
+version = "1.4.0"
+edition = "2021"
+description = "Insomniac Panda GBC Emulator - A Game Boy Color emulator with Link Cable and Chromecast support"
+authors = ["Insomniac Panda"]
+license = "MIT"
+
+[package.metadata.wix]
+upgrade-guid = "A1B2C3D4-E5F6-7890-ABCD-EF1234567890"
+path-guid = "B2C3D4E5-F6A7-8901-BCDE-F12345678901"
+product-name = "Insomniac Panda GBC Emu"
+product-icon = "assets/icon.ico"
+banner = "wix/Banner.bmp"
+dialog = "wix/Dialog.bmp"
+license = false
+eula = false
+
+[dependencies]
+gbc-core = { path = "../core" }
+eframe = "0.29"
+dirs = "5"
+egui = "0.29"
+sdl2 = { version = "0.37", features = ["bundled", "static-link"] }
+gilrs = "0.11"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bincode = "1"
+crc32fast = "1"
+
+# Chromecast support
+rust_cast = "0.19"
+mdns-sd = "0.11"
+flume = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
+
+# Video encoding
+openh264 = "0.6"
+
+# Audio encoding
+fdk-aac = "0.6"
+
+# Utilities
+log = "0.4"
+rand = "0.8"
+
+# Firebase relay (for link cable)
+reqwest = { version = "0.11", features = ["json", "blocking"] }
+ureq = { version = "2", features = ["json"] }
+
+# Miracast support (Windows only)
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Devices_Enumeration",
+    "Media_Miracast",
+    "Graphics_Imaging",
+    "Storage_Streams",
+    "Media_MediaProperties",
+]}

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Insomniac Panda GBC</string>
+    <string name="action_game_library">Game Library</string>
+    <string name="action_open_rom">Open ROM</string>
+    <string name="action_save_state">Save State</string>
+    <string name="action_load_state">Load State</string>
+    <string name="action_link_cable">Link Cable</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_cast">Cast</string>
+</resources>

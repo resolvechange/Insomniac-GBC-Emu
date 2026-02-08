@@ -21,6 +21,7 @@ Get the latest release for your platform from the [Releases page](https://github
 |----------|------|
 | Windows | `Insomniac-Panda-GBC-Emu-Windows-x64.msi` |
 | macOS (Apple Silicon M1/M2/M3) | `Insomniac-Panda-GBC-Emu-macOS-arm64.dmg` |
+| Android | `Insomniac-Panda-GBC-Emu-Android.apk` |
 | Linux | `Insomniac-Panda-GBC-Emu-Linux-x64.tar.gz` |
 
 ## Installation
@@ -39,6 +40,14 @@ Get the latest release for your platform from the [Releases page](https://github
 4. **First launch only:** Right-click the app → select "Open"
    - This is required because the app is not signed with an Apple Developer certificate
    - You only need to do this once; after that it opens normally
+
+### Android
+
+1. Download `Insomniac-Panda-GBC-Emu-Android.apk`
+2. Open the APK file on your Android device
+3. If prompted, enable "Install from unknown sources" in Settings
+4. Install and launch the app
+5. Use on-screen touch controls or connect a Bluetooth controller
 
 ### Linux
 

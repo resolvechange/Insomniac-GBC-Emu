@@ -1,0 +1,148 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-action@stable
+
+      - name: Install WiX v4
+        run: dotnet tool install --global wix
+
+      - name: Build release binary
+        run: cargo build --package gbc-desktop --release
+
+      - name: Build MSI installer
+        working-directory: desktop/wix
+        run: wix build -o Insomniac-Panda-GBC-Emu-Windows-x64.msi main.wxs -d "ExeDir=${{ github.workspace }}\target\release"
+
+      - name: Upload MSI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-msi
+          path: desktop/wix/Insomniac-Panda-GBC-Emu-Windows-x64.msi
+
+  build-macos:
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            arch: x86_64
+          - target: aarch64-apple-darwin
+            arch: arm64
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-action@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install SDL2
+        run: brew install sdl2
+
+      - name: Build release binary
+        run: cargo build --package gbc-desktop --release --target ${{ matrix.target }}
+
+      - name: Create app bundle
+        run: |
+          APP_NAME="Insomniac Panda GBC Emu"
+          APP_DIR="${APP_NAME}.app"
+
+          mkdir -p "${APP_DIR}/Contents/MacOS"
+          mkdir -p "${APP_DIR}/Contents/Resources"
+
+          cp target/${{ matrix.target }}/release/gbc-desktop "${APP_DIR}/Contents/MacOS/"
+          cp desktop/macos/Info.plist "${APP_DIR}/Contents/"
+
+          # Make binary executable
+          chmod +x "${APP_DIR}/Contents/MacOS/gbc-desktop"
+
+      - name: Create DMG
+        run: |
+          APP_NAME="Insomniac Panda GBC Emu"
+          DMG_NAME="Insomniac-Panda-GBC-Emu-macOS-${{ matrix.arch }}.dmg"
+
+          # Create a temporary directory for DMG contents
+          mkdir -p dmg_contents
+          cp -r "${APP_NAME}.app" dmg_contents/
+
+          # Create a symbolic link to Applications folder
+          ln -s /Applications dmg_contents/Applications
+
+          # Create DMG
+          hdiutil create -volname "${APP_NAME}" -srcfolder dmg_contents -ov -format UDZO "${DMG_NAME}"
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: Insomniac-Panda-GBC-Emu-macOS-${{ matrix.arch }}.dmg
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsdl2-dev libasound2-dev libudev-dev pkg-config
+
+      - name: Install Rust
+        uses: dtolnay/rust-action@stable
+
+      - name: Build release binary
+        run: cargo build --package gbc-desktop --release
+
+      - name: Create tarball
+        run: |
+          mkdir -p release
+          cp target/release/gbc-desktop release/
+          tar -czvf Insomniac-Panda-GBC-Emu-Linux-x64.tar.gz -C release .
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: Insomniac-Panda-GBC-Emu-Linux-x64.tar.gz
+
+  create-release:
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Display downloaded files
+        run: find artifacts -type f
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: |
+            artifacts/windows-msi/*.msi
+            artifacts/macos-x86_64/*.dmg
+            artifacts/macos-arm64/*.dmg
+            artifacts/linux-x64/*.tar.gz
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

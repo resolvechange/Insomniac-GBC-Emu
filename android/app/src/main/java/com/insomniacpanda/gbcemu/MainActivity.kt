@@ -32,6 +32,7 @@ class MainActivity : AppCompatActivity() {
         private const val PREFS_NAME = "GBCEmuPrefs"
         private const val KEY_PLAYER_NAME = "playerName"
         private const val KEY_LAST_ROM_URI = "lastRomUri"
+        private const val KEY_VOLUME = "volume"
 
         private const val REQUEST_CODE_OPEN_ROM = 1001
     }
@@ -133,10 +134,13 @@ class MainActivity : AppCompatActivity() {
         // castManager = CastManager(this)
         // castManager.initialize()
 
-        // Load player name from preferences
+        // Load player name and volume from preferences
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val playerName = prefs.getString(KEY_PLAYER_NAME, "Player") ?: "Player"
         linkCableManager.setPlayerName(playerName)
+
+        val savedVolume = prefs.getFloat(KEY_VOLUME, 1.0f)
+        audioPlayer.volume = savedVolume
 
         // Set up UI
         setupUI()
@@ -245,7 +249,7 @@ class MainActivity : AppCompatActivity() {
     private fun loadGameFromLibrary(gameId: String) {
         val entry = gameLibrary.findById(gameId) ?: return
         val romData = gameLibrary.loadRom(entry) ?: run {
-            Toast.makeText(this, "Failed to load ROM", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Failed to load ROM: ${EmulatorCore.getLastError() ?: "Unknown error"}", Toast.LENGTH_LONG).show()
             return
         }
 
@@ -253,6 +257,9 @@ class MainActivity : AppCompatActivity() {
             isRomLoaded = true
             currentGameId = entry.id
             currentRomName = entry.title.ifEmpty { entry.fileName }
+
+            // Enable GBA shoulder buttons if needed
+            updateInputForGameType()
 
             // Start audio
             audioPlayer.start()
@@ -265,8 +272,15 @@ class MainActivity : AppCompatActivity() {
 
             Toast.makeText(this, "Loaded: ${entry.title}", Toast.LENGTH_SHORT).show()
         } else {
-            Toast.makeText(this, "Failed to load ROM", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Failed to load ROM: ${EmulatorCore.getLastError() ?: "Unknown error"}", Toast.LENGTH_LONG).show()
         }
+    }
+
+    /**
+     * Update input handler based on current game type
+     */
+    private fun updateInputForGameType() {
+        inputHandler?.showShoulderButtons = emulatorCore.isGba()
     }
 
     private fun loadBatterySaveFromLibrary(entry: LibraryEntry) {
@@ -285,7 +299,8 @@ class MainActivity : AppCompatActivity() {
         openRomLauncher.launch(arrayOf(
             "application/octet-stream",
             "application/x-gameboy-rom",
-            "application/x-gameboy-color-rom"
+            "application/x-gameboy-color-rom",
+            "application/x-gba-rom"
         ))
     }
 
@@ -303,6 +318,9 @@ class MainActivity : AppCompatActivity() {
                             currentRomUri = uri
                             currentRomName = entry.title.ifEmpty { entry.fileName }
                             currentGameId = entry.id
+
+                            // Enable GBA shoulder buttons if needed
+                            updateInputForGameType()
 
                             // Start audio
                             audioPlayer.start()
@@ -330,7 +348,7 @@ class MainActivity : AppCompatActivity() {
                                 // Permission not available, ignore
                             }
                         } else {
-                            Toast.makeText(this, "Failed to load ROM", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "Failed to load ROM: ${EmulatorCore.getLastError() ?: "Unknown error"}", Toast.LENGTH_LONG).show()
                         }
                     },
                     onFailure = { error ->
@@ -351,6 +369,9 @@ class MainActivity : AppCompatActivity() {
             currentRomName = getFileName(uri)
             currentGameId = null
 
+            // Enable GBA shoulder buttons if needed
+            updateInputForGameType()
+
             // Start audio
             audioPlayer.start()
 
@@ -359,7 +380,7 @@ class MainActivity : AppCompatActivity() {
 
             Toast.makeText(this, "Loaded: $currentRomName", Toast.LENGTH_SHORT).show()
         } else {
-            Toast.makeText(this, "Failed to load ROM", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Failed to load ROM: ${EmulatorCore.getLastError() ?: "Unknown error"}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -511,6 +532,7 @@ class MainActivity : AppCompatActivity() {
             "Save State",
             "Load State",
             "Link Cable",
+            "Volume",
             "Settings"
         )
 
@@ -524,7 +546,8 @@ class MainActivity : AppCompatActivity() {
                     3 -> saveState()
                     4 -> loadState()
                     5 -> linkCableManager.showLinkCableDialog()
-                    6 -> showSettings()
+                    6 -> showVolumeDialog()
+                    7 -> showSettings()
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -648,13 +671,62 @@ class MainActivity : AppCompatActivity() {
                     currentRomUri = null
                     currentGameId = null
                     isRomLoaded = true
+                    updateInputForGameType()
                     audioPlayer.start()
                     Toast.makeText(this, "Loaded: $filename", Toast.LENGTH_SHORT).show()
                 } else {
-                    Toast.makeText(this, "Failed to load ROM", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Failed to load ROM: ${EmulatorCore.getLastError() ?: "Unknown error"}", Toast.LENGTH_LONG).show()
                 }
             }
         )
+    }
+
+    // ========== Volume ==========
+
+    private fun showVolumeDialog() {
+        val currentVolume = (audioPlayer.volume * 100).toInt()
+
+        val seekBar = android.widget.SeekBar(this).apply {
+            max = 100
+            progress = currentVolume
+            setPadding(48, 16, 48, 16)
+        }
+
+        val label = android.widget.TextView(this).apply {
+            text = "$currentVolume%"
+            textAlignment = android.view.View.TEXT_ALIGNMENT_CENTER
+            setPadding(0, 16, 0, 0)
+        }
+
+        seekBar.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                label.text = "$progress%"
+                audioPlayer.volume = progress / 100f
+            }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        })
+
+        val layout = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            addView(label)
+            addView(seekBar)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Volume")
+            .setView(layout)
+            .setPositiveButton("OK") { _, _ ->
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                    .putFloat(KEY_VOLUME, audioPlayer.volume)
+                    .apply()
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                val saved = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .getFloat(KEY_VOLUME, 1.0f)
+                audioPlayer.volume = saved
+            }
+            .show()
     }
 
     // ========== Settings Functions ==========
@@ -699,8 +771,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun showAboutDialog() {
         AlertDialog.Builder(this)
-            .setTitle("Insomniac Panda GBC Emu")
-            .setMessage("A Game Boy Color emulator\n\nFeatures:\n- Link Cable multiplayer\n- Chromecast support\n- Gamepad support")
+            .setTitle("Insomniac Panda Emulator")
+            .setMessage("A Game Boy / Game Boy Color / Game Boy Advance emulator\n\nFeatures:\n- GBC Link Cable multiplayer\n- Auto ROM type detection\n- Gamepad support\n- Save states")
             .setPositiveButton("OK", null)
             .show()
     }

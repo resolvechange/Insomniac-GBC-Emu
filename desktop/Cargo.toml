@@ -18,6 +18,8 @@ eula = false
 
 [dependencies]
 gbc-core = { path = "../core" }
+gba-emu = { path = "../gba" }
+emu-shared = { path = "../shared" }
 eframe = "0.29"
 dirs = "5"
 egui = "0.29"

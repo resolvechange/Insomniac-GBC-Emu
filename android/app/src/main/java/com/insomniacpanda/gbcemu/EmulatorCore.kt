@@ -1,8 +1,9 @@
 package com.insomniacpanda.gbcemu
 
 /**
- * JNI wrapper for the native GBC emulator core.
+ * JNI wrapper for the native GBC/GBA emulator core.
  * All native methods are implemented in the rust-bridge crate.
+ * Automatically detects ROM type and uses appropriate emulator.
  */
 class EmulatorCore {
     companion object {
@@ -19,11 +20,28 @@ class EmulatorCore {
         const val BUTTON_LEFT = 5
         const val BUTTON_UP = 6
         const val BUTTON_DOWN = 7
+        const val BUTTON_L = 8      // GBA L shoulder
+        const val BUTTON_R = 9      // GBA R shoulder
 
-        // Screen dimensions
-        const val SCREEN_WIDTH = 160
-        const val SCREEN_HEIGHT = 144
-        const val FRAMEBUFFER_SIZE = SCREEN_WIDTH * SCREEN_HEIGHT * 3 // RGB888
+        // Game type constants
+        const val GAME_TYPE_GB = 0
+        const val GAME_TYPE_GBC = 1
+        const val GAME_TYPE_GBA = 2
+
+        // Default screen dimensions (GBC)
+        const val GBC_SCREEN_WIDTH = 160
+        const val GBC_SCREEN_HEIGHT = 144
+        const val GBC_FRAMEBUFFER_SIZE = GBC_SCREEN_WIDTH * GBC_SCREEN_HEIGHT * 3 // RGB888
+
+        // GBA screen dimensions
+        const val GBA_SCREEN_WIDTH = 240
+        const val GBA_SCREEN_HEIGHT = 160
+        const val GBA_FRAMEBUFFER_SIZE = GBA_SCREEN_WIDTH * GBA_SCREEN_HEIGHT * 3 // RGB888
+
+        // Legacy constants for backwards compatibility
+        const val SCREEN_WIDTH = GBC_SCREEN_WIDTH
+        const val SCREEN_HEIGHT = GBC_SCREEN_HEIGHT
+        const val FRAMEBUFFER_SIZE = GBC_FRAMEBUFFER_SIZE
 
         // Audio settings
         const val SAMPLE_RATE = 44100
@@ -43,6 +61,15 @@ class EmulatorCore {
 
         @JvmStatic
         private external fun nativeApplyPatch(rom: ByteArray, patch: ByteArray): ByteArray?
+
+        /**
+         * Get the last error message from the native layer (clears it)
+         */
+        @JvmStatic
+        fun getLastError(): String? = nativeGetLastError()
+
+        @JvmStatic
+        private external fun nativeGetLastError(): String?
     }
 
     private var nativePtr: Long = 0
@@ -110,6 +137,49 @@ class EmulatorCore {
             false
         }
     }
+
+    /**
+     * Get current screen width (depends on loaded ROM type)
+     */
+    fun getScreenWidth(): Int {
+        return if (nativePtr != 0L) {
+            nativeGetScreenWidth(nativePtr)
+        } else {
+            GBC_SCREEN_WIDTH
+        }
+    }
+
+    /**
+     * Get current screen height (depends on loaded ROM type)
+     */
+    fun getScreenHeight(): Int {
+        return if (nativePtr != 0L) {
+            nativeGetScreenHeight(nativePtr)
+        } else {
+            GBC_SCREEN_HEIGHT
+        }
+    }
+
+    /**
+     * Get current game type (GAME_TYPE_GB, GAME_TYPE_GBC, or GAME_TYPE_GBA)
+     */
+    fun getGameType(): Int {
+        return if (nativePtr != 0L) {
+            nativeGetGameType(nativePtr)
+        } else {
+            GAME_TYPE_GBC
+        }
+    }
+
+    /**
+     * Check if current game is GBA
+     */
+    fun isGba(): Boolean = getGameType() == GAME_TYPE_GBA
+
+    /**
+     * Get framebuffer size for current game type
+     */
+    fun getFramebufferSize(): Int = getScreenWidth() * getScreenHeight() * 3
 
     /**
      * Set the audio sample rate for the APU
@@ -253,6 +323,9 @@ class EmulatorCore {
     private external fun nativeRunFrame(ptr: Long)
     private external fun nativeGetFramebuffer(ptr: Long, buffer: ByteArray)
     private external fun nativeFrameReady(ptr: Long): Boolean
+    private external fun nativeGetScreenWidth(ptr: Long): Int
+    private external fun nativeGetScreenHeight(ptr: Long): Int
+    private external fun nativeGetGameType(ptr: Long): Int
     private external fun nativeSetSampleRate(ptr: Long, sampleRate: Int)
     private external fun nativeGetAudioSamples(ptr: Long, buffer: FloatArray): Int
     private external fun nativePressButton(ptr: Long, button: Int)

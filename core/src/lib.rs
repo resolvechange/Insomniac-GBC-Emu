@@ -9,6 +9,8 @@ pub mod patcher;
 pub mod link;
 pub mod library;
 
+pub use emu_shared::{self, Button, EmulatorCore, GameType};
+
 use serde::{Deserialize, Serialize};
 use cpu::Cpu;
 use memory::MemoryBus;
@@ -244,5 +246,90 @@ impl Emulator {
     /// Release a button
     pub fn release_button(&mut self, button: input::Button) {
         self.joypad.release(button);
+    }
+}
+
+/// Convert shared Button to GBC input::Button
+fn shared_to_gbc_button(button: Button) -> Option<input::Button> {
+    match button {
+        Button::A => Some(input::Button::A),
+        Button::B => Some(input::Button::B),
+        Button::Select => Some(input::Button::Select),
+        Button::Start => Some(input::Button::Start),
+        Button::Right => Some(input::Button::Right),
+        Button::Left => Some(input::Button::Left),
+        Button::Up => Some(input::Button::Up),
+        Button::Down => Some(input::Button::Down),
+        Button::L | Button::R => None, // GBC doesn't have shoulder buttons
+    }
+}
+
+impl EmulatorCore for Emulator {
+    fn load_rom(&mut self, rom: &[u8]) -> Result<(), String> {
+        Emulator::load_rom(self, rom.to_vec())
+    }
+
+    fn run_frame(&mut self) {
+        Emulator::run_frame(self)
+    }
+
+    fn framebuffer(&self) -> &[u8] {
+        Emulator::framebuffer(self)
+    }
+
+    fn screen_width(&self) -> u32 {
+        SCREEN_WIDTH as u32
+    }
+
+    fn screen_height(&self) -> u32 {
+        SCREEN_HEIGHT as u32
+    }
+
+    fn drain_audio_samples(&mut self) -> Vec<(f32, f32)> {
+        Emulator::drain_audio_samples(self)
+    }
+
+    fn press_button(&mut self, button: Button) {
+        if let Some(btn) = shared_to_gbc_button(button) {
+            Emulator::press_button(self, btn);
+        }
+    }
+
+    fn release_button(&mut self, button: Button) {
+        if let Some(btn) = shared_to_gbc_button(button) {
+            Emulator::release_button(self, btn);
+        }
+    }
+
+    fn save_state(&self) -> Result<Vec<u8>, String> {
+        bincode::serialize(self).map_err(|e| e.to_string())
+    }
+
+    fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+        let loaded: Emulator = bincode::deserialize(data).map_err(|e| e.to_string())?;
+        *self = loaded;
+        // Restore framebuffer
+        self.ppu.framebuffer = vec![255; SCREEN_WIDTH * SCREEN_HEIGHT * 3];
+        Ok(())
+    }
+
+    fn get_save_data(&self) -> Option<Vec<u8>> {
+        self.save_data()
+    }
+
+    fn load_save_data(&mut self, data: &[u8]) {
+        self.load_save(data);
+    }
+
+    fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.bus.apu.mixer.set_sample_rate(sample_rate as f32);
+    }
+
+    fn game_type(&self) -> GameType {
+        if self.is_cgb {
+            GameType::GameBoyColor
+        } else {
+            GameType::GameBoy
+        }
     }
 }

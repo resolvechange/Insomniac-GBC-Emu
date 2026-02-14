@@ -9,8 +9,9 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
 /**
- * OpenGL ES 2.0 renderer for the GBC framebuffer.
- * Renders a 160x144 RGB888 texture to a fullscreen quad with integer scaling.
+ * OpenGL ES 2.0 renderer for the GBC/GBA framebuffer.
+ * Renders a texture to a fullscreen quad with integer scaling.
+ * Supports both GBC (160x144) and GBA (240x160) resolutions.
  */
 class EmulatorRenderer(
     private val emulatorCore: EmulatorCore,
@@ -18,9 +19,6 @@ class EmulatorRenderer(
 ) : GLSurfaceView.Renderer {
 
     companion object {
-        private const val SCREEN_WIDTH = EmulatorCore.SCREEN_WIDTH
-        private const val SCREEN_HEIGHT = EmulatorCore.SCREEN_HEIGHT
-
         private const val VERTEX_SHADER = """
             attribute vec4 aPosition;
             attribute vec2 aTexCoord;
@@ -50,11 +48,15 @@ class EmulatorRenderer(
     private lateinit var vertexBuffer: FloatBuffer
     private lateinit var texCoordBuffer: FloatBuffer
 
-    private val framebuffer = ByteArray(EmulatorCore.FRAMEBUFFER_SIZE)
+    // Dynamic screen dimensions
+    private var screenWidth: Int = EmulatorCore.GBC_SCREEN_WIDTH
+    private var screenHeight: Int = EmulatorCore.GBC_SCREEN_HEIGHT
+    private var framebuffer = ByteArray(EmulatorCore.GBC_FRAMEBUFFER_SIZE)
     private lateinit var textureBuffer: ByteBuffer
 
     private var surfaceWidth: Int = 0
     private var surfaceHeight: Int = 0
+    private var needsTextureResize = false
 
     @Volatile
     var isRunning = true
@@ -84,35 +86,84 @@ class EmulatorRenderer(
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
+        // Get current screen dimensions from emulator
+        updateScreenDimensions()
+
         // Allocate texture buffer
-        textureBuffer = ByteBuffer.allocateDirect(EmulatorCore.FRAMEBUFFER_SIZE)
+        val bufferSize = screenWidth * screenHeight * 3
+        textureBuffer = ByteBuffer.allocateDirect(bufferSize)
             .order(ByteOrder.nativeOrder())
 
         // Initialize texture with black
         GLES20.glTexImage2D(
             GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGB,
-            SCREEN_WIDTH, SCREEN_HEIGHT, 0,
+            screenWidth, screenHeight, 0,
             GLES20.GL_RGB, GLES20.GL_UNSIGNED_BYTE, textureBuffer
         )
+    }
+
+    /**
+     * Update screen dimensions from emulator and resize buffers if needed
+     */
+    private fun updateScreenDimensions() {
+        val newWidth = emulatorCore.getScreenWidth()
+        val newHeight = emulatorCore.getScreenHeight()
+
+        if (newWidth != screenWidth || newHeight != screenHeight) {
+            screenWidth = newWidth
+            screenHeight = newHeight
+            framebuffer = ByteArray(screenWidth * screenHeight * 3)
+            needsTextureResize = true
+        }
+    }
+
+    /**
+     * Resize texture for new screen dimensions
+     */
+    private fun resizeTexture() {
+        val bufferSize = screenWidth * screenHeight * 3
+        textureBuffer = ByteBuffer.allocateDirect(bufferSize)
+            .order(ByteOrder.nativeOrder())
+
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGB,
+            screenWidth, screenHeight, 0,
+            GLES20.GL_RGB, GLES20.GL_UNSIGNED_BYTE, textureBuffer
+        )
+
+        // Recalculate viewport
+        if (surfaceWidth > 0 && surfaceHeight > 0) {
+            updateViewport()
+        }
+
+        needsTextureResize = false
+    }
+
+    /**
+     * Update viewport to maintain proper scaling
+     */
+    private fun updateViewport() {
+        // Calculate integer scaling to fit screen while maintaining aspect ratio
+        val scaleX = surfaceWidth / screenWidth
+        val scaleY = surfaceHeight / screenHeight
+        val scale = maxOf(1, minOf(scaleX, scaleY))
+
+        val scaledWidth = screenWidth * scale
+        val scaledHeight = screenHeight * scale
+
+        // Center the viewport
+        val offsetX = (surfaceWidth - scaledWidth) / 2
+        val offsetY = (surfaceHeight - scaledHeight) / 2
+
+        GLES20.glViewport(offsetX, offsetY, scaledWidth, scaledHeight)
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         surfaceWidth = width
         surfaceHeight = height
 
-        // Calculate integer scaling to fit screen while maintaining aspect ratio
-        val scaleX = width / SCREEN_WIDTH
-        val scaleY = height / SCREEN_HEIGHT
-        val scale = maxOf(1, minOf(scaleX, scaleY))
-
-        val scaledWidth = SCREEN_WIDTH * scale
-        val scaledHeight = SCREEN_HEIGHT * scale
-
-        // Center the viewport
-        val offsetX = (width - scaledWidth) / 2
-        val offsetY = (height - scaledHeight) / 2
-
-        GLES20.glViewport(offsetX, offsetY, scaledWidth, scaledHeight)
+        updateViewport()
 
         // Create vertex and texcoord buffers for fullscreen quad
         val vertices = floatArrayOf(
@@ -147,6 +198,12 @@ class EmulatorRenderer(
             return
         }
 
+        // Check if screen dimensions have changed (new ROM loaded)
+        updateScreenDimensions()
+        if (needsTextureResize) {
+            resizeTexture()
+        }
+
         // Frame timing - only run emulator frames at the correct rate
         val currentTime = System.nanoTime()
         accumulatedTime += currentTime - lastFrameTime
@@ -176,7 +233,7 @@ class EmulatorRenderer(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
         GLES20.glTexSubImage2D(
             GLES20.GL_TEXTURE_2D, 0, 0, 0,
-            SCREEN_WIDTH, SCREEN_HEIGHT,
+            screenWidth, screenHeight,
             GLES20.GL_RGB, GLES20.GL_UNSIGNED_BYTE, textureBuffer
         )
 

@@ -1,0 +1,25 @@
+[package]
+name = "arm7tdmi"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rustboyadvance-utils = { path = "../utils" }
+log = "0.4"
+bit = "0.1"
+cfg-if = "1.0"
+serde = { version = "1", features = ["derive", "rc"] }
+ansi_term = "0.12"
+colored = "2"
+byteorder = "1"
+num = "0.4"
+num-traits = "0.2"
+enum-primitive-derive = "0.3"
+gdbstub = "0.7"
+gdbstub_arch = "0.3"
+
+[build-dependencies]
+bit = "0.1"
+
+[features]
+debugger = []

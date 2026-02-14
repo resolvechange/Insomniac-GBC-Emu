@@ -170,10 +170,13 @@ impl LibraryUI {
                     .show(ui, |ui| {
                         for entry in entries {
                             // Type indicator
-                            let type_color = match entry.cgb_flag {
-                                gbc_core::cartridge::CgbFlag::CgbOnly => egui::Color32::from_rgb(100, 180, 255),
-                                gbc_core::cartridge::CgbFlag::CgbCompatible => egui::Color32::from_rgb(180, 180, 100),
-                                gbc_core::cartridge::CgbFlag::DmgOnly => egui::Color32::from_rgb(150, 150, 150),
+                            let type_color = match entry.platform {
+                                gbc_core::library::LibraryGameType::Gba => egui::Color32::from_rgb(180, 100, 255),
+                                _ => match entry.cgb_flag {
+                                    gbc_core::cartridge::CgbFlag::CgbOnly => egui::Color32::from_rgb(100, 180, 255),
+                                    gbc_core::cartridge::CgbFlag::CgbCompatible => egui::Color32::from_rgb(180, 180, 100),
+                                    gbc_core::cartridge::CgbFlag::DmgOnly => egui::Color32::from_rgb(150, 150, 150),
+                                },
                             };
                             ui.label(RichText::new(entry.type_indicator()).color(type_color));
 
@@ -182,8 +185,10 @@ impl LibraryUI {
                             let title = entry.file_name
                                 .strip_suffix(".gb")
                                 .or_else(|| entry.file_name.strip_suffix(".gbc"))
+                                .or_else(|| entry.file_name.strip_suffix(".gba"))
                                 .or_else(|| entry.file_name.strip_suffix(".GB"))
                                 .or_else(|| entry.file_name.strip_suffix(".GBC"))
+                                .or_else(|| entry.file_name.strip_suffix(".GBA"))
                                 .unwrap_or(&entry.file_name);
 
                             let is_selected = self.selected_game.as_ref() == Some(&entry.id);

@@ -13,14 +13,99 @@ mod library_ui;
 mod patcher_ui;
 
 use eframe::egui;
-use gbc_core::{Emulator, SCREEN_WIDTH, SCREEN_HEIGHT};
-use gbc_core::link::LinkAdapter;
+use emu_shared::{EmulatorCore, GameType, detect_game_type};
+use gbc_core::link::{LinkAdapter, LinkState};
 use gui::{GuiState, GuiAction};
 use std::path::PathBuf;
 use std::time::{Instant, Duration};
 
 // Game Boy runs at ~59.7275 FPS (4194304 Hz CPU / 70224 cycles per frame)
 const TARGET_FRAME_TIME: Duration = Duration::from_nanos(16_742_706); // 1/59.7275 sec
+
+/// Active emulator core - either GBC or GBA.
+enum ActiveEmulator {
+    Gbc(gbc_core::Emulator),
+    Gba(gba_emu::GbaEmulator),
+}
+
+impl ActiveEmulator {
+    /// Get screen width for the active emulator.
+    fn screen_width(&self) -> u32 {
+        match self {
+            ActiveEmulator::Gbc(_) => gbc_core::SCREEN_WIDTH as u32,
+            ActiveEmulator::Gba(_) => gba_emu::SCREEN_WIDTH as u32,
+        }
+    }
+
+    /// Get screen height for the active emulator.
+    fn screen_height(&self) -> u32 {
+        match self {
+            ActiveEmulator::Gbc(_) => gbc_core::SCREEN_HEIGHT as u32,
+            ActiveEmulator::Gba(_) => gba_emu::SCREEN_HEIGHT as u32,
+        }
+    }
+
+    /// Get game type.
+    fn game_type(&self) -> GameType {
+        match self {
+            ActiveEmulator::Gbc(emu) => emu.game_type(),
+            ActiveEmulator::Gba(_) => GameType::GameBoyAdvance,
+        }
+    }
+
+    /// Get the framebuffer.
+    fn framebuffer(&self) -> &[u8] {
+        match self {
+            ActiveEmulator::Gbc(emu) => emu.framebuffer(),
+            ActiveEmulator::Gba(emu) => emu.framebuffer(),
+        }
+    }
+
+    /// Run one frame.
+    fn run_frame(&mut self) {
+        match self {
+            ActiveEmulator::Gbc(emu) => emu.run_frame(),
+            ActiveEmulator::Gba(emu) => emu.run_frame(),
+        }
+    }
+
+    /// Drain audio samples.
+    fn drain_audio_samples(&mut self) -> Vec<(f32, f32)> {
+        match self {
+            ActiveEmulator::Gbc(emu) => emu.drain_audio_samples(),
+            ActiveEmulator::Gba(emu) => emu.drain_audio_samples(),
+        }
+    }
+
+    /// Get save data.
+    fn get_save_data(&self) -> Option<Vec<u8>> {
+        match self {
+            ActiveEmulator::Gbc(emu) => emu.get_save_data(),
+            ActiveEmulator::Gba(emu) => emu.get_save_data(),
+        }
+    }
+
+    /// Check if GBC emulator.
+    fn is_gbc(&self) -> bool {
+        matches!(self, ActiveEmulator::Gbc(_))
+    }
+
+    /// Get GBC emulator reference (for link cable).
+    fn as_gbc(&self) -> Option<&gbc_core::Emulator> {
+        match self {
+            ActiveEmulator::Gbc(emu) => Some(emu),
+            ActiveEmulator::Gba(_) => None,
+        }
+    }
+
+    /// Get GBC emulator mutable reference.
+    fn as_gbc_mut(&mut self) -> Option<&mut gbc_core::Emulator> {
+        match self {
+            ActiveEmulator::Gbc(emu) => Some(emu),
+            ActiveEmulator::Gba(_) => None,
+        }
+    }
+}
 
 /// High-precision frame timing using spin-wait hybrid.
 ///
@@ -44,10 +129,14 @@ fn spin_sleep_until(deadline: Instant) {
 }
 
 fn main() -> eframe::Result<()> {
+    // Start with GBC screen dimensions as default window size
+    let default_width = gbc_core::SCREEN_WIDTH as f32 * 3.0 + 20.0;
+    let default_height = gbc_core::SCREEN_HEIGHT as f32 * 3.0 + 60.0;
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([SCREEN_WIDTH as f32 * 3.0 + 20.0, SCREEN_HEIGHT as f32 * 3.0 + 60.0])
-            .with_title("Insomniac Panda GBC Emu"),
+            .with_inner_size([default_width, default_height])
+            .with_title("Insomniac Panda Emulator"),
         ..Default::default()
     };
 
@@ -59,7 +148,7 @@ fn main() -> eframe::Result<()> {
 }
 
 struct App {
-    emu: Emulator,
+    emu: ActiveEmulator,
     renderer: renderer::EmuRenderer,
     input_mapper: input::InputMapper,
     gui: GuiState,
@@ -87,13 +176,13 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let mut emu = Emulator::new();
+        let mut gbc_emu = gbc_core::Emulator::new();
 
         let audio = match audio::AudioOutput::new() {
             Ok(a) => {
                 // Update APU sample rate to match audio device
                 println!("Setting APU sample rate to {} Hz", a.sample_rate);
-                emu.bus.apu.mixer.set_sample_rate(a.sample_rate as f32);
+                gbc_emu.bus.apu.mixer.set_sample_rate(a.sample_rate as f32);
                 Some(a)
             }
             Err(e) => {
@@ -102,7 +191,7 @@ impl App {
             }
         };
         Self {
-            emu,
+            emu: ActiveEmulator::Gbc(gbc_emu),
             renderer: renderer::EmuRenderer::new(),
             input_mapper: input::InputMapper::new(),
             gui: GuiState::new(),
@@ -126,7 +215,7 @@ impl App {
 
     fn open_rom(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Game Boy ROMs", &["gb", "gbc"])
+            .add_filter("Game ROMs", &["gb", "gbc", "gba"])
             .pick_file()
         {
             match std::fs::read(&path) {
@@ -137,7 +226,7 @@ impl App {
                         .and_then(|s| s.to_str())
                         .unwrap_or("unknown.gb");
 
-                    // Auto-import to library
+                    // Auto-import to library (GBC and GBA)
                     match self.library_manager.import_or_get_entry(&data, filename) {
                         Ok(entry) => {
                             self.load_game_from_entry(&entry, data);
@@ -145,7 +234,12 @@ impl App {
                         Err(e) => {
                             // Fall back to direct load if import fails
                             eprintln!("Library import failed: {}", e);
-                            self.load_rom_directly(data, path);
+                            let game_type = detect_game_type(&data);
+                            if game_type == GameType::GameBoyAdvance {
+                                self.load_gba_rom_directly(data, path);
+                            } else {
+                                self.load_rom_directly(data, path);
+                            }
                         }
                     }
                 }
@@ -154,9 +248,68 @@ impl App {
         }
     }
 
+    /// Load a GBA ROM directly (fallback when library import fails).
+    fn load_gba_rom_directly(&mut self, data: Vec<u8>, path: PathBuf) {
+        let mut gba = gba_emu::GbaEmulator::new();
+
+        // Set sample rate if audio is available
+        if let Some(ref audio) = self.audio {
+            gba.set_sample_rate(audio.sample_rate);
+        }
+
+        match gba.load_rom(&data) {
+            Ok(()) => {
+                // Update game hash for link cable before moving gba
+                let hash = gba.game_hash();
+                self.link_relay.set_game_hash(hash);
+                self.link_direct.set_game_hash(hash);
+
+                self.emu = ActiveEmulator::Gba(gba);
+                self.rom_loaded = true;
+                self.gui.rom_path = Some(path.clone());
+                self.current_game = None;
+
+                // Set save path
+                let sav_path = path.with_extension("sav");
+                self.save_path = Some(sav_path);
+
+                self.gui.show_status("Loaded GBA ROM".to_string());
+            }
+            Err(e) => {
+                self.gui.show_status(format!("Failed to load GBA ROM: {}", e));
+            }
+        }
+    }
+
     /// Load a game from a library entry.
     fn load_game_from_entry(&mut self, entry: &gbc_core::library::LibraryEntry, rom_data: Vec<u8>) {
-        match self.emu.load_rom(rom_data.clone()) {
+        // Detect game type
+        let game_type = detect_game_type(&rom_data);
+
+        let result = if game_type == GameType::GameBoyAdvance {
+            let mut gba = gba_emu::GbaEmulator::new();
+            if let Some(ref audio) = self.audio {
+                gba.set_sample_rate(audio.sample_rate);
+            }
+            let res = gba.load_rom(&rom_data);
+            if res.is_ok() {
+                self.emu = ActiveEmulator::Gba(gba);
+            }
+            res
+        } else {
+            // Create new GBC emulator
+            let mut gbc = gbc_core::Emulator::new();
+            if let Some(ref audio) = self.audio {
+                gbc.bus.apu.mixer.set_sample_rate(audio.sample_rate as f32);
+            }
+            let res = gbc.load_rom(rom_data.clone());
+            if res.is_ok() {
+                self.emu = ActiveEmulator::Gbc(gbc);
+            }
+            res
+        };
+
+        match result {
             Ok(()) => {
                 self.rom_loaded = true;
                 self.current_game = Some(entry.id.clone());
@@ -168,7 +321,9 @@ impl App {
                 // Try loading battery save from library
                 if save_path.exists() {
                     if let Ok(save_data) = std::fs::read(&save_path) {
-                        self.emu.load_save(&save_data);
+                        if let Some(gbc) = self.emu.as_gbc_mut() {
+                            gbc.load_save(&save_data);
+                        }
                     }
                 }
 
@@ -190,8 +345,15 @@ impl App {
 
     /// Load a ROM directly without library (fallback).
     fn load_rom_directly(&mut self, data: Vec<u8>, path: PathBuf) {
-        match self.emu.load_rom(data.clone()) {
+        // Create new GBC emulator
+        let mut gbc = gbc_core::Emulator::new();
+        if let Some(ref audio) = self.audio {
+            gbc.bus.apu.mixer.set_sample_rate(audio.sample_rate as f32);
+        }
+
+        match gbc.load_rom(data.clone()) {
             Ok(()) => {
+                self.emu = ActiveEmulator::Gbc(gbc);
                 self.rom_loaded = true;
                 self.gui.rom_path = Some(path.clone());
                 self.current_game = None;
@@ -200,7 +362,9 @@ impl App {
                 let sav_path = path.with_extension("sav");
                 if sav_path.exists() {
                     if let Ok(save_data) = std::fs::read(&sav_path) {
-                        self.emu.load_save(&save_data);
+                        if let Some(emu) = self.emu.as_gbc_mut() {
+                            emu.load_save(&save_data);
+                        }
                     }
                 }
                 self.save_path = Some(sav_path);
@@ -235,16 +399,12 @@ impl App {
     /// Import a ROM from file dialog into the library.
     fn import_rom_to_library(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Game Boy ROMs", &["gb", "gbc"])
+            .add_filter("Game ROMs", &["gb", "gbc", "gba"])
             .pick_file()
         {
             match self.library_manager.import_rom(&path) {
-                Ok(entry) => {
-                    self.gui.show_status(format!("Imported: {}", entry.title));
-                }
-                Err(e) => {
-                    self.gui.show_status(e);
-                }
+                Ok(entry) => self.gui.show_status(format!("Imported: {}", entry.title)),
+                Err(e) => self.gui.show_status(e),
             }
         }
     }
@@ -303,7 +463,7 @@ impl App {
                     .and_then(|s| s.to_str())
                     .unwrap_or("unknown.gb");
 
-                // Auto-import to library
+                // Auto-import to library (GBC and GBA)
                 match self.library_manager.import_or_get_entry(&data, filename) {
                     Ok(entry) => {
                         self.load_game_from_entry(&entry, data);
@@ -311,7 +471,12 @@ impl App {
                     Err(e) => {
                         // Fall back to direct load if import fails
                         eprintln!("Library import failed: {}", e);
-                        self.load_rom_directly(data, path.clone());
+                        let game_type = detect_game_type(&data);
+                        if game_type == GameType::GameBoyAdvance {
+                            self.load_gba_rom_directly(data, path.clone());
+                        } else {
+                            self.load_rom_directly(data, path.clone());
+                        }
                     }
                 }
             }
@@ -322,7 +487,7 @@ impl App {
     }
 
     fn save_battery(&self) {
-        if let (Some(path), Some(data)) = (&self.save_path, self.emu.save_data()) {
+        if let (Some(path), Some(data)) = (&self.save_path, self.emu.get_save_data()) {
             let _ = std::fs::write(path, data);
         }
     }
@@ -346,18 +511,25 @@ impl App {
             return;
         }
 
-        // Prepare MBC state before serialization
-        self.emu.bus.prepare_for_save();
+        // Prepare MBC state before serialization (GBC only)
+        if let Some(gbc) = self.emu.as_gbc_mut() {
+            gbc.bus.prepare_for_save();
+        }
 
         if let Some(state_path) = self.get_state_path(slot) {
-            match serde_json::to_string(&self.emu) {
-                Ok(json) => {
-                    match std::fs::write(&state_path, json) {
-                        Ok(()) => self.gui.show_status(format!("Saved to slot {}", slot)),
-                        Err(e) => self.gui.show_status(format!("Save failed: {}", e)),
+            // Use GBC-specific serialization for now (GBA save states not yet implemented)
+            if let Some(gbc) = self.emu.as_gbc() {
+                match serde_json::to_string(gbc) {
+                    Ok(json) => {
+                        match std::fs::write(&state_path, json) {
+                            Ok(()) => self.gui.show_status(format!("Saved to slot {}", slot)),
+                            Err(e) => self.gui.show_status(format!("Save failed: {}", e)),
+                        }
                     }
+                    Err(e) => self.gui.show_status(format!("Serialize failed: {}", e)),
                 }
-                Err(e) => self.gui.show_status(format!("Serialize failed: {}", e)),
+            } else {
+                self.gui.show_status("Save states not yet supported for GBA".to_string());
             }
         }
     }
@@ -365,6 +537,12 @@ impl App {
     fn load_state_from_slot(&mut self, slot: u8) {
         if !self.rom_loaded {
             self.gui.show_status("No ROM loaded".to_string());
+            return;
+        }
+
+        // GBC only for now
+        if !self.emu.is_gbc() {
+            self.gui.show_status("Save states not yet supported for GBA".to_string());
             return;
         }
 
@@ -376,20 +554,22 @@ impl App {
 
             match std::fs::read_to_string(&state_path) {
                 Ok(json) => {
-                    match serde_json::from_str::<Emulator>(&json) {
+                    match serde_json::from_str::<gbc_core::Emulator>(&json) {
                         Ok(mut loaded_emu) => {
                             // Restore framebuffer which is skipped in serde
                             loaded_emu.ppu.framebuffer = vec![255; gbc_core::SCREEN_WIDTH * gbc_core::SCREEN_HEIGHT * 3];
 
                             // Re-create MBC from original ROM before restoring state
-                            if let Some(ref cart) = self.emu.cartridge {
-                                let mbc = gbc_core::memory::mbc::create_mbc(cart);
-                                loaded_emu.bus.set_mbc(mbc);
-                                loaded_emu.bus.restore_from_save();
-                                loaded_emu.cartridge = Some(cart.clone());
+                            if let Some(gbc) = self.emu.as_gbc() {
+                                if let Some(ref cart) = gbc.cartridge {
+                                    let mbc = gbc_core::memory::mbc::create_mbc(cart);
+                                    loaded_emu.bus.set_mbc(mbc);
+                                    loaded_emu.bus.restore_from_save();
+                                    loaded_emu.cartridge = Some(cart.clone());
+                                }
                             }
 
-                            self.emu = loaded_emu;
+                            self.emu = ActiveEmulator::Gbc(loaded_emu);
                             self.gui.show_status(format!("Loaded slot {}", slot));
                         }
                         Err(e) => self.gui.show_status(format!("Load failed: {}", e)),
@@ -401,28 +581,39 @@ impl App {
     }
 
     fn run_frame_with_breakpoints(&mut self) {
-        use gbc_core::link::LinkState;
+        match &mut self.emu {
+            ActiveEmulator::Gbc(gbc) => {
+                use gbc_core::link::LinkState;
 
-        let mut frame_cycles = 0u32;
-        let _use_link = self.link_relay.state() == LinkState::Connected
-            || self.link_direct.state() == LinkState::Connected;
+                let mut frame_cycles = 0u32;
 
-        while frame_cycles < gbc_core::CYCLES_PER_FRAME {
-            // Check breakpoint before each instruction
-            if !self.debugger.breakpoints.is_empty() &&
-               self.debugger.check_breakpoint(self.emu.cpu.regs.pc) {
-                self.gui.paused = true;
-                return;
+                while frame_cycles < gbc_core::CYCLES_PER_FRAME {
+                    // Check breakpoint before each instruction
+                    if !self.debugger.breakpoints.is_empty() &&
+                       self.debugger.check_breakpoint(gbc.cpu.regs.pc) {
+                        self.gui.paused = true;
+                        return;
+                    }
+
+                    // Use network-aware step when link is connected
+                    frame_cycles += if self.link_relay.state() == LinkState::Connected {
+                        gbc.step_with_link(&mut self.link_relay)
+                    } else if self.link_direct.state() == LinkState::Connected {
+                        gbc.step_with_link(&mut self.link_direct)
+                    } else {
+                        gbc.step()
+                    };
+                }
             }
-
-            // Use network-aware step when link is connected
-            frame_cycles += if self.link_relay.state() == LinkState::Connected {
-                self.emu.step_with_link(&mut self.link_relay)
-            } else if self.link_direct.state() == LinkState::Connected {
-                self.emu.step_with_link(&mut self.link_direct)
-            } else {
-                self.emu.step()
-            };
+            ActiveEmulator::Gba(gba) => {
+                // Use network-aware frame when link is connected
+                // Note: Only Firebase relay supports GBA link, not direct TCP
+                if self.link_relay.state() == LinkState::Connected {
+                    gba.run_frame_with_link(&mut self.link_relay);
+                } else {
+                    gba.run_frame();
+                }
+            }
         }
     }
 }
@@ -430,7 +621,10 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Process input (keyboard and gamepad)
-        self.input_mapper.process_input(ctx, &mut self.emu);
+        match &mut self.emu {
+            ActiveEmulator::Gbc(gbc) => self.input_mapper.process_input(ctx, gbc),
+            ActiveEmulator::Gba(gba) => self.input_mapper.process_input(ctx, gba),
+        }
 
         // Handle save/load slot keyboard shortcuts
         ctx.input(|i| {
@@ -470,10 +664,14 @@ impl eframe::App for App {
                     self.load_state_from_slot(slot);
                 }
                 GuiAction::Reset => {
-                    if let Some(ref cart) = self.emu.cartridge {
-                        let rom = cart.rom.clone();
-                        let _ = self.emu.load_rom(rom);
+                    // Reset GBC emulator by reloading the ROM
+                    if let Some(gbc) = self.emu.as_gbc_mut() {
+                        if let Some(ref cart) = gbc.cartridge.clone() {
+                            let rom = cart.rom.clone();
+                            let _ = gbc.load_rom(rom);
+                        }
                     }
+                    // TODO: GBA reset support
                 }
                 GuiAction::Quit => {
                     self.save_battery();
@@ -520,7 +718,7 @@ impl eframe::App for App {
             match self.patcher_ui.show(ctx) {
                 patcher_ui::PatcherAction::SelectRom => {
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Game Boy ROMs", &["gb", "gbc"])
+                        .add_filter("Game ROMs", &["gb", "gbc", "gba"])
                         .pick_file()
                     {
                         self.patcher_ui.set_rom_path(path);
@@ -550,8 +748,14 @@ impl eframe::App for App {
 
         // Run emulation with audio-driven frame pacing
         if self.rom_loaded && !self.gui.paused {
-            // Check for breakpoints before running
-            if self.debugger.check_breakpoint(self.emu.cpu.regs.pc) {
+            // Check for breakpoints before running (GBC only)
+            let breakpoint_hit = if let Some(gbc) = self.emu.as_gbc() {
+                self.debugger.check_breakpoint(gbc.cpu.regs.pc)
+            } else {
+                false
+            };
+
+            if breakpoint_hit {
                 self.gui.paused = true;
             } else if self.skip_next_frame {
                 // Skip frame to let audio buffer drain (overflow recovery)
@@ -621,18 +825,20 @@ impl eframe::App for App {
         }
 
         // Render screen
-        self.renderer.update_texture(ctx, self.emu.framebuffer());
+        let screen_width = self.emu.screen_width();
+        let screen_height = self.emu.screen_height();
+        self.renderer.update_texture_with_size(ctx, self.emu.framebuffer(), screen_width, screen_height);
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(ref tex) = self.renderer.texture {
                 let available = ui.available_size();
 
                 // Calculate scale to fit while maintaining aspect ratio
-                let scale_x = available.x / SCREEN_WIDTH as f32;
-                let scale_y = available.y / SCREEN_HEIGHT as f32;
+                let scale_x = available.x / screen_width as f32;
+                let scale_y = available.y / screen_height as f32;
                 let scale = scale_x.min(scale_y).max(1.0); // At least 1x scale
 
-                let size = egui::vec2(SCREEN_WIDTH as f32 * scale, SCREEN_HEIGHT as f32 * scale);
+                let size = egui::vec2(screen_width as f32 * scale, screen_height as f32 * scale);
 
                 // Center the image
                 ui.centered_and_justified(|ui| {
@@ -658,9 +864,11 @@ impl eframe::App for App {
             }
         });
 
-        // Debugger window
+        // Debugger window (GBC only)
         if self.gui.show_debugger {
-            self.debugger.show(ctx, &self.emu);
+            if let Some(gbc) = self.emu.as_gbc() {
+                self.debugger.show(ctx, gbc);
+            }
         }
 
         // Controls window

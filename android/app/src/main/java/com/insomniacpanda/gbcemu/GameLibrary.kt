@@ -8,6 +8,16 @@ import java.io.File
 import java.util.zip.CRC32
 
 /**
+ * Game type enum - GB, GBC, or GBA.
+ */
+@Serializable
+enum class GameType {
+    GameBoy,
+    GameBoyColor,
+    GameBoyAdvance
+}
+
+/**
  * CGB compatibility flag matching core Rust enum.
  */
 @Serializable
@@ -44,13 +54,18 @@ data class LibraryEntry(
     val hasBattery: Boolean,
     val romSize: Int,
     val crc32: Long,
-    val globalChecksum: Int
+    val globalChecksum: Int,
+    val gameType: GameType = GameType.GameBoyColor  // Default for backwards compatibility
 ) {
     /**
      * Get ROM filename for storage.
      */
     fun romFilename(): String {
-        val ext = if (cgbFlag == CgbFlag.CgbOnly) "gbc" else "gb"
+        val ext = when (gameType) {
+            GameType.GameBoyAdvance -> "gba"
+            GameType.GameBoyColor -> "gbc"
+            GameType.GameBoy -> "gb"
+        }
         return "$id.$ext"
     }
 
@@ -67,17 +82,40 @@ data class LibraryEntry(
     /**
      * Get type indicator for display.
      */
-    fun typeIndicator(): String = when (cgbFlag) {
-        CgbFlag.DmgOnly -> "DMG"
-        CgbFlag.CgbCompatible -> "DMG/CGB"
-        CgbFlag.CgbOnly -> "CGB"
+    fun typeIndicator(): String = when (gameType) {
+        GameType.GameBoyAdvance -> "GBA"
+        GameType.GameBoyColor -> when (cgbFlag) {
+            CgbFlag.DmgOnly -> "DMG"
+            CgbFlag.CgbCompatible -> "DMG/CGB"
+            CgbFlag.CgbOnly -> "CGB"
+        }
+        GameType.GameBoy -> "DMG"
     }
+
+    /**
+     * Check if this is a GBA game.
+     */
+    fun isGba(): Boolean = gameType == GameType.GameBoyAdvance
 
     companion object {
         /**
-         * Create a LibraryEntry from ROM data.
+         * Detect if ROM data is a GBA ROM.
+         * GBA ROMs have a fixed value of 0x96 at offset 0xB2.
+         */
+        private fun isGbaRom(romData: ByteArray): Boolean {
+            return romData.size >= 0xB3 && (romData[0xB2].toInt() and 0xFF) == 0x96
+        }
+
+        /**
+         * Create a LibraryEntry from ROM data (supports GB, GBC, and GBA).
          */
         fun fromRomData(romData: ByteArray, filename: String): LibraryEntry? {
+            // Check for GBA ROM first
+            if (isGbaRom(romData)) {
+                return fromGbaRomData(romData, filename)
+            }
+
+            // GB/GBC ROM parsing
             if (romData.size < 0x150) return null
 
             // Parse header
@@ -91,6 +129,12 @@ data class LibraryEntry(
                 0x80 -> CgbFlag.CgbCompatible
                 0xC0 -> CgbFlag.CgbOnly
                 else -> CgbFlag.DmgOnly
+            }
+
+            val gameType = when (cgbFlag) {
+                CgbFlag.CgbOnly -> GameType.GameBoyColor
+                CgbFlag.CgbCompatible -> GameType.GameBoyColor
+                CgbFlag.DmgOnly -> GameType.GameBoy
             }
 
             val cartType = romData[0x147].toInt() and 0xFF
@@ -119,7 +163,51 @@ data class LibraryEntry(
                 hasBattery = hasBattery,
                 romSize = romSize,
                 crc32 = crc32,
-                globalChecksum = globalChecksum
+                globalChecksum = globalChecksum,
+                gameType = gameType
+            )
+        }
+
+        /**
+         * Create a LibraryEntry from GBA ROM data.
+         */
+        private fun fromGbaRomData(romData: ByteArray, filename: String): LibraryEntry? {
+            if (romData.size < 0xC0) return null
+
+            // GBA header: Title at 0xA0-0xAB (12 bytes)
+            val titleBytes = romData.slice(0xA0 until 0xAC)
+                .takeWhile { it != 0.toByte() }
+                .toByteArray()
+            val title = String(titleBytes, Charsets.US_ASCII).trim()
+
+            // GBA games typically have battery saves for cartridge backup types
+            // We'll assume battery support for now (can be refined based on backup type)
+            val hasBattery = true
+
+            // Compute CRC32
+            val crc = CRC32()
+            crc.update(romData)
+            val crc32 = crc.value
+
+            // For GBA, use the game code as part of ID
+            val gameCodeBytes = romData.slice(0xAC until 0xB0).toByteArray()
+            val gameCode = String(gameCodeBytes, Charsets.US_ASCII)
+
+            val id = String.format("GBA_%s_%08X", gameCode, crc32)
+
+            return LibraryEntry(
+                id = id,
+                title = title.ifEmpty { filename.substringBeforeLast(".") },
+                cgbFlag = CgbFlag.DmgOnly,  // Not applicable for GBA
+                mbcType = MbcType.None,      // Not applicable for GBA
+                fileName = filename,
+                importDate = System.currentTimeMillis() / 1000,
+                lastPlayed = null,
+                hasBattery = hasBattery,
+                romSize = romData.size,
+                crc32 = crc32,
+                globalChecksum = 0,  // GBA doesn't use this
+                gameType = GameType.GameBoyAdvance
             )
         }
 
@@ -152,6 +240,18 @@ data class LibraryEntry(
          * Compute game ID from ROM data without creating full entry.
          */
         fun computeGameId(romData: ByteArray): String? {
+            // Check for GBA ROM
+            if (isGbaRom(romData)) {
+                if (romData.size < 0xB0) return null
+                val crc = CRC32()
+                crc.update(romData)
+                val crc32 = crc.value
+                val gameCodeBytes = romData.slice(0xAC until 0xB0).toByteArray()
+                val gameCode = String(gameCodeBytes, Charsets.US_ASCII)
+                return String.format("GBA_%s_%08X", gameCode, crc32)
+            }
+
+            // GB/GBC ROM
             if (romData.size < 0x150) return null
             val crc = CRC32()
             crc.update(romData)

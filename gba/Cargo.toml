@@ -1,0 +1,12 @@
+[package]
+name = "gba-emu"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rustboyadvance-core = { path = "core" }
+emu-shared = { path = "../shared" }
+log = "0.4"
+bincode = "1"
+serde = { version = "1", features = ["derive"] }
+ringbuf = "0.4"

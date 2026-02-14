@@ -1,5 +1,5 @@
 use egui::Key;
-use gbc_core::input::Button;
+use emu_shared::Button;
 use gilrs::{Gilrs, Event, EventType, Axis, Button as GilrsButton, GamepadId};
 
 pub struct InputMapper {
@@ -53,6 +53,8 @@ impl InputMapper {
             (Key::ArrowLeft, Button::Left),
             (Key::ArrowUp, Button::Up),
             (Key::ArrowDown, Button::Down),
+            (Key::Q, Button::L),  // GBA L button
+            (Key::E, Button::R),  // GBA R button
         ]
     }
 
@@ -66,6 +68,8 @@ impl InputMapper {
             (GilrsButton::DPadDown, Button::Down),
             (GilrsButton::DPadLeft, Button::Left),
             (GilrsButton::DPadRight, Button::Right),
+            (GilrsButton::LeftTrigger, Button::L),   // GBA L button
+            (GilrsButton::RightTrigger, Button::R),  // GBA R button
         ]
     }
 
@@ -242,10 +246,12 @@ impl InputMapper {
             Button::Down => "Down",
             Button::Left => "Left",
             Button::Right => "Right",
+            Button::L => "L (GBA)",
+            Button::R => "R (GBA)",
         }
     }
 
-    /// Returns all buttons in display order
+    /// Returns all buttons in display order (including GBA buttons)
     pub fn all_buttons() -> &'static [Button] {
         &[
             Button::A,
@@ -256,6 +262,8 @@ impl InputMapper {
             Button::Down,
             Button::Left,
             Button::Right,
+            Button::L,
+            Button::R,
         ]
     }
 
@@ -298,7 +306,7 @@ impl InputMapper {
         false
     }
 
-    pub fn process_input(&mut self, ctx: &egui::Context, emu: &mut gbc_core::Emulator) {
+    pub fn process_input<E: emu_shared::EmulatorCore>(&mut self, ctx: &egui::Context, emu: &mut E) {
         // Keyboard input
         ctx.input(|input| {
             for &(key, button) in &self.key_map {
@@ -387,7 +395,7 @@ impl InputMapper {
         false
     }
 
-    fn handle_axis(&mut self, emu: &mut gbc_core::Emulator, axis: Axis, value: f32) {
+    fn handle_axis<E: emu_shared::EmulatorCore>(&mut self, emu: &mut E, axis: Axis, value: f32) {
         const DEADZONE: f32 = 0.5;
 
         match axis {

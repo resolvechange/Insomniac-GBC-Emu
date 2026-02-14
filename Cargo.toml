@@ -1,3 +1,12 @@
 [workspace]
-members = ["core", "desktop", "android/rust-bridge"]
+members = [
+    "core",
+    "desktop",
+    "android/rust-bridge",
+    "shared",
+    "gba",
+    "gba/utils",
+    "gba/arm7tdmi",
+    "gba/core",
+]
 resolver = "2"

@@ -1,16 +1,18 @@
-# Insomniac Panda GBC Emulator
+# Insomniac Panda GBC/GBA Emulator
 
-A full-featured Game Boy Color emulator for Windows, macOS, Linux, and Android.
+A full-featured Game Boy Color and Game Boy Advance emulator for Windows, macOS, Linux, and Android.
 
 ## Features
 
-- Accurate Game Boy and Game Boy Color emulation
+- Accurate Game Boy, Game Boy Color, and Game Boy Advance emulation
+- Auto-detects ROM type (GB/GBC/GBA) and uses the appropriate emulator core
 - Save states (5 slots)
 - Game library with auto-import
 - Link cable multiplayer (online via Firebase relay or direct P2P)
 - Chromecast support
 - ROM patching (IPS, UPS, BPS)
 - Gamepad support (PlayStation, Xbox, Switch, generic controllers)
+- GBA shoulder button support (L/R)
 - Fast forward mode
 
 ## Download
@@ -66,6 +68,8 @@ Get the latest release for your platform from the [Releases page](https://github
 | B | X |
 | Start | Enter |
 | Select | Backspace |
+| L (GBA) | Q |
+| R (GBA) | E |
 
 ### Save States
 
@@ -78,7 +82,7 @@ Supports PlayStation, Xbox, Switch Pro, and generic USB/Bluetooth controllers. B
 
 ## Link Cable Multiplayer
 
-Play multiplayer games like Pokemon trades or Tetris battles:
+Play multiplayer games like Pokemon trades or Tetris battles (GBC and GBA):
 
 1. Both players load the same game
 2. Go to **Link Cable** menu

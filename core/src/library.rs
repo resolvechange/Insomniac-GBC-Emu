@@ -3,6 +3,20 @@
 use serde::{Deserialize, Serialize};
 use crate::cartridge::{Cartridge, CgbFlag, MbcType};
 
+/// Platform type for a library entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum LibraryGameType {
+    Gb,
+    Gbc,
+    Gba,
+}
+
+impl Default for LibraryGameType {
+    fn default() -> Self {
+        Self::Gb
+    }
+}
+
 /// A single game entry in the library.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibraryEntry {
@@ -28,6 +42,9 @@ pub struct LibraryEntry {
     pub crc32: u32,
     /// Global checksum from cartridge header
     pub global_checksum: u16,
+    /// Platform type (defaults to Gb for backwards compat with existing library.json)
+    #[serde(default)]
+    pub platform: LibraryGameType,
 }
 
 impl LibraryEntry {
@@ -43,6 +60,12 @@ impl LibraryEntry {
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
+        let platform = match cart.header.cgb_flag {
+            CgbFlag::CgbOnly => LibraryGameType::Gbc,
+            CgbFlag::CgbCompatible => LibraryGameType::Gbc,
+            CgbFlag::DmgOnly => LibraryGameType::Gb,
+        };
+
         Self {
             id,
             title: cart.header.title.clone(),
@@ -55,14 +78,62 @@ impl LibraryEntry {
             rom_size: rom.len(),
             crc32,
             global_checksum,
+            platform,
         }
     }
 
-    /// Generate the ROM filename for storage: "{id}.gb" or "{id}.gbc"
+    /// Create a library entry from GBA ROM data.
+    pub fn from_gba_rom(rom: &[u8], filename: &str) -> Self {
+        let crc32 = crc32fast::hash(rom);
+
+        // Read title from GBA header (0xA0..0xAC)
+        let title = if rom.len() > 0xAC {
+            std::str::from_utf8(&rom[0xA0..0xAC])
+                .unwrap_or("Unknown")
+                .trim_end_matches('\0')
+                .to_string()
+        } else {
+            "Unknown".to_string()
+        };
+
+        // Read game code from GBA header (0xAC..0xAF) for ID generation
+        let game_code = if rom.len() > 0xAF {
+            ((rom[0xAC] as u16) << 8) | rom[0xAD] as u16
+        } else {
+            0
+        };
+
+        let id = format!("{:08X}_{:04X}", crc32, game_code);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        Self {
+            id,
+            title,
+            cgb_flag: CgbFlag::DmgOnly,
+            mbc_type: MbcType::None,
+            file_name: filename.to_string(),
+            import_date: now,
+            last_played: None,
+            has_battery: false,
+            rom_size: rom.len(),
+            crc32,
+            global_checksum: game_code,
+            platform: LibraryGameType::Gba,
+        }
+    }
+
+    /// Generate the ROM filename for storage: "{id}.gb", "{id}.gbc", or "{id}.gba"
     pub fn rom_filename(&self) -> String {
-        let ext = match self.cgb_flag {
-            CgbFlag::CgbOnly => "gbc",
-            _ => "gb",
+        let ext = match self.platform {
+            LibraryGameType::Gba => "gba",
+            _ => match self.cgb_flag {
+                CgbFlag::CgbOnly => "gbc",
+                _ => "gb",
+            },
         };
         format!("{}.{}", self.id, ext)
     }
@@ -77,12 +148,15 @@ impl LibraryEntry {
         format!("{}.slot{}.state", self.id, slot)
     }
 
-    /// Get a short type indicator for display (DMG, CGB, or DMG/CGB)
+    /// Get a short type indicator for display (DMG, CGB, DMG/CGB, or GBA)
     pub fn type_indicator(&self) -> &'static str {
-        match self.cgb_flag {
-            CgbFlag::DmgOnly => "DMG",
-            CgbFlag::CgbCompatible => "DMG/CGB",
-            CgbFlag::CgbOnly => "CGB",
+        match self.platform {
+            LibraryGameType::Gba => "GBA",
+            _ => match self.cgb_flag {
+                CgbFlag::DmgOnly => "DMG",
+                CgbFlag::CgbCompatible => "DMG/CGB",
+                CgbFlag::CgbOnly => "CGB",
+            },
         }
     }
 }
@@ -187,10 +261,22 @@ impl GameLibrary {
 
     /// Compute the game ID for a ROM without creating an entry.
     pub fn compute_game_id(rom: &[u8]) -> Option<String> {
+        let crc32 = crc32fast::hash(rom);
+
+        // Detect GBA ROM (byte 0xB2 == 0x96)
+        if rom.len() >= 0xB3 && rom[0xB2] == 0x96 {
+            let game_code = if rom.len() > 0xAF {
+                ((rom[0xAC] as u16) << 8) | rom[0xAD] as u16
+            } else {
+                0
+            };
+            return Some(format!("{:08X}_{:04X}", crc32, game_code));
+        }
+
+        // GBC/GB ROM
         if rom.len() < 0x150 {
             return None;
         }
-        let crc32 = crc32fast::hash(rom);
         let global_checksum = ((rom[0x14E] as u16) << 8) | (rom[0x14F] as u16);
         Some(format!("{:08X}_{:04X}", crc32, global_checksum))
     }
@@ -214,6 +300,7 @@ mod tests {
             rom_size: 32768,
             crc32: 0xA1B2C3D4,
             global_checksum: 0x1234,
+            platform: LibraryGameType::Gbc,
         };
 
         assert_eq!(entry.rom_filename(), "A1B2C3D4_1234.gbc");
@@ -237,6 +324,7 @@ mod tests {
             rom_size: 32768,
             crc32: 0x12345678,
             global_checksum: 0x0001,
+            platform: LibraryGameType::default(),
         };
 
         // Add should succeed

@@ -1,6 +1,7 @@
-//! JNI Bridge for GBC Emulator on Android
+//! JNI Bridge for GBC/GBA Emulator on Android
 //!
-//! Provides native bindings for the gbc-core emulator to be used from Kotlin/Java.
+//! Provides native bindings for both gbc-core and gba-emu emulators to be used from Kotlin/Java.
+//! Automatically detects ROM type and uses the appropriate emulator core.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,20 +10,67 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use jni::objects::{JByteArray, JClass, JFloatArray, JObject, JString};
+use jni::objects::{JByteArray, JClass, JFloatArray, JString};
 use jni::sys::{jboolean, jbyteArray, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
-use gbc_core::input::Button;
+/// Stores the last error message for retrieval by the Android UI layer.
+static LAST_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+use emu_shared::{Button, EmulatorCore, GameType, detect_game_type};
 use gbc_core::link::{LinkAdapter, LinkState};
 use gbc_core::patcher;
-use gbc_core::Emulator;
+use gba_emu::{GbaLinkAdapter, GbaLinkData};
 
 use serde::{Deserialize, Serialize};
 
 // ============================================================================
 // Emulator Wrapper
 // ============================================================================
+
+/// Active emulator - either GBC or GBA
+enum ActiveEmulator {
+    Gbc(gbc_core::Emulator),
+    Gba(gba_emu::GbaEmulator),
+}
+
+impl ActiveEmulator {
+    fn screen_width(&self) -> u32 {
+        match self {
+            ActiveEmulator::Gbc(_) => gbc_core::SCREEN_WIDTH as u32,
+            ActiveEmulator::Gba(_) => gba_emu::SCREEN_WIDTH as u32,
+        }
+    }
+
+    fn screen_height(&self) -> u32 {
+        match self {
+            ActiveEmulator::Gbc(_) => gbc_core::SCREEN_HEIGHT as u32,
+            ActiveEmulator::Gba(_) => gba_emu::SCREEN_HEIGHT as u32,
+        }
+    }
+
+    fn game_type(&self) -> GameType {
+        match self {
+            ActiveEmulator::Gbc(_) => GameType::GameBoyColor,
+            ActiveEmulator::Gba(_) => GameType::GameBoyAdvance,
+        }
+    }
+
+    fn as_gbc(&self) -> Option<&gbc_core::Emulator> {
+        match self {
+            ActiveEmulator::Gbc(emu) => Some(emu),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn as_gbc_mut(&mut self) -> Option<&mut gbc_core::Emulator> {
+        match self {
+            ActiveEmulator::Gbc(emu) => Some(emu),
+            _ => None,
+        }
+    }
+}
 
 /// Wrapper that holds the emulator and optional link adapter
 /// Uses a Mutex to ensure thread-safe access from multiple threads
@@ -32,7 +80,7 @@ struct EmulatorWrapper {
 }
 
 struct EmulatorInner {
-    emulator: Emulator,
+    emulator: ActiveEmulator,
     link: Option<FirebaseRelay>,
 }
 
@@ -40,7 +88,7 @@ impl EmulatorWrapper {
     fn new() -> Self {
         Self {
             inner: Mutex::new(EmulatorInner {
-                emulator: Emulator::new(),
+                emulator: ActiveEmulator::Gbc(gbc_core::Emulator::new()),
                 link: None,
             }),
         }
@@ -62,7 +110,7 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeInit(
             .with_max_level(log::LevelFilter::Debug)
             .with_tag("GBCEmulator"),
     );
-    log::info!("GBC Emulator native library initialized");
+    log::info!("GBC/GBA Emulator native library initialized");
 }
 
 /// Create a new emulator instance, returns a pointer
@@ -89,7 +137,7 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeDestroy
     }
 }
 
-/// Load a ROM from byte array
+/// Load a ROM from byte array (auto-detects GBC vs GBA)
 #[no_mangle]
 pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeLoadRom<'local>(
     mut env: JNIEnv<'local>,
@@ -98,32 +146,99 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeLoadRom
     rom: JByteArray<'local>,
 ) -> jboolean {
     if ptr == 0 {
+        log::error!("nativeLoadRom: ptr is null");
+        if let Ok(mut err) = LAST_ERROR.lock() { *err = Some("Emulator not initialized".into()); }
         return JNI_FALSE;
     }
 
     let wrapper = unsafe { &*(ptr as *mut EmulatorWrapper) };
     let mut inner = match wrapper.inner.lock() {
         Ok(guard) => guard,
-        Err(_) => return JNI_FALSE,
+        Err(e) => {
+            let msg = format!("Internal error: emulator lock failed: {}", e);
+            log::error!("{}", msg);
+            if let Ok(mut err) = LAST_ERROR.lock() { *err = Some(msg); }
+            return JNI_FALSE;
+        }
     };
 
     let rom_data = match env.convert_byte_array(rom) {
         Ok(data) => data,
         Err(e) => {
-            log::error!("Failed to convert ROM byte array: {}", e);
+            let msg = format!("Failed to read ROM data: {}", e);
+            log::error!("{}", msg);
+            if let Ok(mut err) = LAST_ERROR.lock() { *err = Some(msg); }
             return JNI_FALSE;
         }
     };
 
-    match inner.emulator.load_rom(rom_data) {
-        Ok(()) => {
-            log::info!("ROM loaded successfully");
-            JNI_TRUE
+    // Detect game type and create appropriate emulator
+    let game_type = detect_game_type(&rom_data);
+    log::info!("Detected game type: {:?}", game_type);
+
+    match game_type {
+        GameType::GameBoyAdvance => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut emu = gba_emu::GbaEmulator::new();
+                emu.load_rom(&rom_data).map(|_| emu)
+            })) {
+                Ok(Ok(emu)) => {
+                    log::info!("GBA ROM loaded successfully");
+                    inner.emulator = ActiveEmulator::Gba(emu);
+                    // Disconnect any existing link (GBA link not supported yet)
+                    inner.link = None;
+                    JNI_TRUE
+                }
+                Ok(Err(e)) => {
+                    let msg = format!("Failed to load GBA ROM: {}", e);
+                    log::error!("{}", msg);
+                    if let Ok(mut err) = LAST_ERROR.lock() { *err = Some(msg); }
+                    JNI_FALSE
+                }
+                Err(_) => {
+                    let msg = "Failed to load GBA ROM: internal panic".to_string();
+                    log::error!("{}", msg);
+                    if let Ok(mut err) = LAST_ERROR.lock() { *err = Some(msg); }
+                    JNI_FALSE
+                }
+            }
         }
-        Err(e) => {
-            log::error!("Failed to load ROM: {}", e);
-            JNI_FALSE
+        GameType::GameBoy | GameType::GameBoyColor => {
+            let mut emu = gbc_core::Emulator::new();
+            match emu.load_rom(rom_data) {
+                Ok(()) => {
+                    log::info!("GBC ROM loaded successfully");
+                    inner.emulator = ActiveEmulator::Gbc(emu);
+                    JNI_TRUE
+                }
+                Err(e) => {
+                    let msg = format!("Failed to load GBC ROM: {}", e);
+                    log::error!("{}", msg);
+                    if let Ok(mut err) = LAST_ERROR.lock() { *err = Some(msg); }
+                    JNI_FALSE
+                }
+            }
         }
+    }
+}
+
+/// Get the last error message and clear it
+#[no_mangle]
+pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeGetLastError<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let null_string = std::ptr::null_mut();
+    let msg = match LAST_ERROR.lock() {
+        Ok(mut err) => err.take(),
+        Err(_) => None,
+    };
+    match msg {
+        Some(s) => match env.new_string(&s) {
+            Ok(js) => js.into_raw(),
+            Err(_) => null_string,
+        },
+        None => null_string,
     }
 }
 
@@ -187,17 +302,36 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeRunFram
     let wrapper = unsafe { &*(ptr as *mut EmulatorWrapper) };
     let mut inner = match wrapper.inner.lock() {
         Ok(guard) => guard,
-        Err(_) => return,
+        Err(e) => {
+            log::warn!("nativeRunFrame: mutex poisoned, recovering");
+            e.into_inner()
+        }
     };
 
-    // Take link out temporarily to avoid borrow checker issues
-    let has_link = inner.link.is_some();
-    if has_link {
-        let mut link = inner.link.take().unwrap();
-        inner.emulator.run_frame_with_link(&mut link);
-        inner.link = Some(link);
-    } else {
-        inner.emulator.run_frame();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Check if we have a link - handle link separately based on emulator type
+        let has_link = inner.link.is_some();
+
+        if has_link {
+            let mut link = inner.link.take().unwrap();
+            match &mut inner.emulator {
+                ActiveEmulator::Gbc(emu) => {
+                    emu.run_frame_with_link(&mut link);
+                }
+                ActiveEmulator::Gba(emu) => {
+                    emu.run_frame_with_link(&mut link);
+                }
+            }
+            inner.link = Some(link);
+        } else {
+            match &mut inner.emulator {
+                ActiveEmulator::Gbc(emu) => emu.run_frame(),
+                ActiveEmulator::Gba(emu) => emu.run_frame(),
+            }
+        }
+    }));
+    if let Err(_) = result {
+        log::error!("nativeRunFrame: panic caught during frame execution");
     }
 }
 
@@ -205,7 +339,8 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeRunFram
 // JNI: Graphics
 // ============================================================================
 
-/// Get framebuffer data (RGB888, 160x144 = 69120 bytes)
+/// Get framebuffer data (RGB888, size depends on emulator type)
+/// GBC: 160x144 = 69120 bytes, GBA: 240x160 = 115200 bytes
 #[no_mangle]
 pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeGetFramebuffer<'local>(
     mut env: JNIEnv<'local>,
@@ -222,13 +357,81 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeGetFram
         Ok(guard) => guard,
         Err(_) => return,
     };
-    let fb = inner.emulator.framebuffer();
+
+    let fb = match &inner.emulator {
+        ActiveEmulator::Gbc(emu) => emu.framebuffer(),
+        ActiveEmulator::Gba(emu) => emu.framebuffer(),
+    };
 
     // Convert to i8 slice for JNI
     let fb_i8: &[i8] = unsafe { std::slice::from_raw_parts(fb.as_ptr() as *const i8, fb.len()) };
 
     if let Err(e) = env.set_byte_array_region(&buffer, 0, fb_i8) {
         log::error!("Failed to copy framebuffer: {}", e);
+    }
+}
+
+/// Get screen width for current emulator
+#[no_mangle]
+pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeGetScreenWidth(
+    _env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+) -> jint {
+    if ptr == 0 {
+        return 160; // Default to GBC
+    }
+
+    let wrapper = unsafe { &*(ptr as *mut EmulatorWrapper) };
+    let inner = match wrapper.inner.lock() {
+        Ok(guard) => guard,
+        Err(_) => return 160,
+    };
+
+    inner.emulator.screen_width() as jint
+}
+
+/// Get screen height for current emulator
+#[no_mangle]
+pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeGetScreenHeight(
+    _env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+) -> jint {
+    if ptr == 0 {
+        return 144; // Default to GBC
+    }
+
+    let wrapper = unsafe { &*(ptr as *mut EmulatorWrapper) };
+    let inner = match wrapper.inner.lock() {
+        Ok(guard) => guard,
+        Err(_) => return 144,
+    };
+
+    inner.emulator.screen_height() as jint
+}
+
+/// Get game type (0 = GB, 1 = GBC, 2 = GBA)
+#[no_mangle]
+pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeGetGameType(
+    _env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+) -> jint {
+    if ptr == 0 {
+        return 1; // Default to GBC
+    }
+
+    let wrapper = unsafe { &*(ptr as *mut EmulatorWrapper) };
+    let inner = match wrapper.inner.lock() {
+        Ok(guard) => guard,
+        Err(_) => return 1,
+    };
+
+    match inner.emulator.game_type() {
+        GameType::GameBoy => 0,
+        GameType::GameBoyColor => 1,
+        GameType::GameBoyAdvance => 2,
     }
 }
 
@@ -248,10 +451,15 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeFrameRe
         Ok(guard) => guard,
         Err(_) => return JNI_FALSE,
     };
-    if inner.emulator.frame_ready() {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
+
+    match &mut inner.emulator {
+        ActiveEmulator::Gbc(emu) => {
+            if emu.frame_ready() { JNI_TRUE } else { JNI_FALSE }
+        }
+        ActiveEmulator::Gba(_) => {
+            // GBA always has a frame ready after run_frame()
+            JNI_TRUE
+        }
     }
 }
 
@@ -277,7 +485,14 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeSetSamp
         Err(_) => return,
     };
 
-    inner.emulator.bus.apu.mixer.set_sample_rate(sample_rate as f32);
+    match &mut inner.emulator {
+        ActiveEmulator::Gbc(emu) => {
+            emu.bus.apu.mixer.set_sample_rate(sample_rate as f32);
+        }
+        ActiveEmulator::Gba(emu) => {
+            emu.set_sample_rate(sample_rate as u32);
+        }
+    }
     log::info!("Audio sample rate set to {} Hz", sample_rate);
 }
 
@@ -299,7 +514,11 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeGetAudi
         Ok(guard) => guard,
         Err(_) => return 0,
     };
-    let samples = inner.emulator.drain_audio_samples();
+
+    let samples = match &mut inner.emulator {
+        ActiveEmulator::Gbc(emu) => emu.drain_audio_samples(),
+        ActiveEmulator::Gba(emu) => emu.drain_audio_samples(),
+    };
 
     if samples.is_empty() {
         return 0;
@@ -343,6 +562,8 @@ fn button_from_int(button: jint) -> Option<Button> {
         5 => Some(Button::Left),
         6 => Some(Button::Up),
         7 => Some(Button::Down),
+        8 => Some(Button::L),  // GBA L shoulder button
+        9 => Some(Button::R),  // GBA R shoulder button
         _ => None,
     }
 }
@@ -366,7 +587,10 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativePressBu
     };
 
     if let Some(btn) = button_from_int(button) {
-        inner.emulator.press_button(btn);
+        match &mut inner.emulator {
+            ActiveEmulator::Gbc(emu) => EmulatorCore::press_button(emu, btn),
+            ActiveEmulator::Gba(emu) => EmulatorCore::press_button(emu, btn),
+        }
     }
 }
 
@@ -389,7 +613,10 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeRelease
     };
 
     if let Some(btn) = button_from_int(button) {
-        inner.emulator.release_button(btn);
+        match &mut inner.emulator {
+            ActiveEmulator::Gbc(emu) => EmulatorCore::release_button(emu, btn),
+            ActiveEmulator::Gba(emu) => EmulatorCore::release_button(emu, btn),
+        }
     }
 }
 
@@ -397,7 +624,7 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeRelease
 // JNI: Save States
 // ============================================================================
 
-/// Save emulator state to byte array (prepares MBC state before serializing)
+/// Save emulator state to byte array
 #[no_mangle]
 pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeSaveState<'local>(
     env: JNIEnv<'local>,
@@ -416,10 +643,18 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeSaveSta
         Err(_) => return null_array,
     };
 
-    // Prepare MBC state before serialization
-    inner.emulator.bus.prepare_for_save();
+    let result = match &mut inner.emulator {
+        ActiveEmulator::Gbc(emu) => {
+            // Prepare MBC state before serialization
+            emu.bus.prepare_for_save();
+            bincode::serialize(emu).map_err(|e| format!("{}", e))
+        }
+        ActiveEmulator::Gba(emu) => {
+            emu.save_state()
+        }
+    };
 
-    match bincode::serialize(&inner.emulator) {
+    match result {
         Ok(data) => match env.byte_array_from_slice(&data) {
             Ok(arr) => arr.into_raw(),
             Err(e) => {
@@ -434,7 +669,7 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeSaveSta
     }
 }
 
-/// Load emulator state from byte array (restores MBC from ROM and applies saved state)
+/// Load emulator state from byte array
 #[no_mangle]
 pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeLoadState<'local>(
     mut env: JNIEnv<'local>,
@@ -460,26 +695,42 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeLoadSta
         }
     };
 
-    match bincode::deserialize::<Emulator>(&state_data) {
-        Ok(mut loaded_emu) => {
-            // Restore framebuffer
-            loaded_emu.ppu.framebuffer = vec![255; gbc_core::SCREEN_WIDTH * gbc_core::SCREEN_HEIGHT * 3];
+    match &mut inner.emulator {
+        ActiveEmulator::Gbc(current_emu) => {
+            match bincode::deserialize::<gbc_core::Emulator>(&state_data) {
+                Ok(mut loaded_emu) => {
+                    // Restore framebuffer
+                    loaded_emu.ppu.framebuffer = vec![255; gbc_core::SCREEN_WIDTH * gbc_core::SCREEN_HEIGHT * 3];
 
-            // Re-create MBC from original ROM and restore saved state
-            if let Some(ref cart) = inner.emulator.cartridge {
-                let mbc = gbc_core::memory::mbc::create_mbc(cart);
-                loaded_emu.bus.set_mbc(mbc);
-                loaded_emu.bus.restore_from_save();
-                loaded_emu.cartridge = Some(cart.clone());
+                    // Re-create MBC from original ROM and restore saved state
+                    if let Some(ref cart) = current_emu.cartridge {
+                        let mbc = gbc_core::memory::mbc::create_mbc(cart);
+                        loaded_emu.bus.set_mbc(mbc);
+                        loaded_emu.bus.restore_from_save();
+                        loaded_emu.cartridge = Some(cart.clone());
+                    }
+
+                    *current_emu = loaded_emu;
+                    log::info!("GBC state loaded successfully");
+                    JNI_TRUE
+                }
+                Err(e) => {
+                    log::error!("Failed to deserialize GBC save state: {}", e);
+                    JNI_FALSE
+                }
             }
-
-            inner.emulator = loaded_emu;
-            log::info!("State loaded successfully");
-            JNI_TRUE
         }
-        Err(e) => {
-            log::error!("Failed to deserialize save state: {}", e);
-            JNI_FALSE
+        ActiveEmulator::Gba(emu) => {
+            match emu.load_state(&state_data) {
+                Ok(()) => {
+                    log::info!("GBA state loaded successfully");
+                    JNI_TRUE
+                }
+                Err(e) => {
+                    log::error!("Failed to load GBA save state: {}", e);
+                    JNI_FALSE
+                }
+            }
         }
     }
 }
@@ -503,7 +754,12 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeGetSave
         Err(_) => return null_array,
     };
 
-    match inner.emulator.save_data() {
+    let save_data = match &inner.emulator {
+        ActiveEmulator::Gbc(emu) => emu.save_data(),
+        ActiveEmulator::Gba(emu) => emu.get_save_data(),
+    };
+
+    match save_data {
         Some(data) => match env.byte_array_from_slice(&data) {
             Ok(arr) => arr.into_raw(),
             Err(e) => {
@@ -541,7 +797,10 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeLoadSav
         }
     };
 
-    inner.emulator.load_save(&save_data);
+    match &mut inner.emulator {
+        ActiveEmulator::Gbc(emu) => emu.load_save(&save_data),
+        ActiveEmulator::Gba(emu) => emu.load_save_data(&save_data),
+    }
     log::info!("Battery save loaded");
 }
 
@@ -566,9 +825,22 @@ struct RelayMessage {
     timestamp: u64,
 }
 
+/// GBA-specific message in the relay queue
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GbaRelayMessage {
+    seq: u32,
+    msg_type: String,
+    data: u32,
+    #[serde(default)]
+    player_id: u8,
+    from: String,
+    timestamp: u64,
+}
+
 #[derive(Debug)]
 enum RelayCommand {
     SendByte(u8),
+    SendGbaData(GbaLinkData),
     Shutdown,
 }
 
@@ -578,6 +850,7 @@ enum RelayEvent {
     Joined { peer_name: String },
     PeerJoined { peer_name: String },
     ReceivedByte(u8),
+    ReceivedGbaData(GbaLinkData),
     PeerDisconnected,
     Error(String),
     LatencyUpdate(u32),
@@ -595,8 +868,10 @@ struct FirebaseRelay {
     thread_handle: Option<JoinHandle<()>>,
     shutdown_flag: Arc<AtomicBool>,
     incoming_bytes: Vec<u8>,
+    incoming_gba_data: Vec<GbaLinkData>,
     transfer_pending: bool,
     latency_ms: Option<u32>,
+    gba_player_id: u8,
 }
 
 impl FirebaseRelay {
@@ -613,8 +888,10 @@ impl FirebaseRelay {
             thread_handle: None,
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             incoming_bytes: Vec::new(),
+            incoming_gba_data: Vec::new(),
             transfer_pending: false,
             latency_ms: None,
+            gba_player_id: 0,
         }
     }
 
@@ -638,7 +915,7 @@ impl FirebaseRelay {
     fn create_room(&mut self) -> Result<String, String> {
         // Auto-clear error state
         if self.state == LinkState::Error {
-            self.disconnect();
+            self.disconnect_internal();
         }
 
         if self.state != LinkState::Disconnected {
@@ -664,7 +941,7 @@ impl FirebaseRelay {
     fn join_room(&mut self, room_code: &str) -> Result<(), String> {
         // Auto-clear error state
         if self.state == LinkState::Error {
-            self.disconnect();
+            self.disconnect_internal();
         }
 
         if self.state != LinkState::Disconnected {
@@ -746,11 +1023,13 @@ impl FirebaseRelay {
                 RelayEvent::RoomCreated(code) => {
                     log::info!("Event: Room created - {}", code);
                     self.room_code = Some(code);
+                    self.gba_player_id = 0; // Host is player 0
                 }
                 RelayEvent::Joined { peer_name } => {
                     log::info!("Event: Joined room, peer: {}", peer_name);
                     self.state = LinkState::Connected;
                     self.peer_name = Some(peer_name.clone());
+                    self.gba_player_id = 1; // Guest is player 1
                 }
                 RelayEvent::PeerJoined { peer_name } => {
                     log::info!("Event: Peer joined - {}", peer_name);
@@ -759,6 +1038,10 @@ impl FirebaseRelay {
                 }
                 RelayEvent::ReceivedByte(byte) => {
                     self.incoming_bytes.push(byte);
+                    self.transfer_pending = false;
+                }
+                RelayEvent::ReceivedGbaData(data) => {
+                    self.incoming_gba_data.push(data);
                     self.transfer_pending = false;
                 }
                 RelayEvent::PeerDisconnected => {
@@ -783,7 +1066,67 @@ impl FirebaseRelay {
         self.cmd_tx = None;
         self.event_rx = None;
         self.incoming_bytes.clear();
+        self.incoming_gba_data.clear();
         self.transfer_pending = false;
+    }
+
+    /// Internal disconnect implementation (avoids trait ambiguity)
+    fn disconnect_internal(&mut self) {
+        if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.send(RelayCommand::Shutdown);
+        }
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        self.state = LinkState::Disconnected;
+        self.cleanup();
+
+        if let Some(handle) = self.thread_handle.take() {
+            let _ = handle.join();
+        }
+
+        self.room_code = None;
+        self.peer_name = None;
+    }
+}
+
+/// GBA Link Adapter implementation for FirebaseRelay
+impl GbaLinkAdapter for FirebaseRelay {
+    fn is_connected(&self) -> bool {
+        self.state == LinkState::Connected
+    }
+
+    fn is_parent(&self) -> bool {
+        self.is_host
+    }
+
+    fn get_player_id(&self) -> u8 {
+        self.gba_player_id
+    }
+
+    fn poll_data(&mut self) -> Option<GbaLinkData> {
+        if self.incoming_gba_data.is_empty() {
+            None
+        } else {
+            Some(self.incoming_gba_data.remove(0))
+        }
+    }
+
+    fn send_data(&mut self, data: GbaLinkData) {
+        if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.send(RelayCommand::SendGbaData(data));
+            self.transfer_pending = true;
+        }
+    }
+
+    fn tick(&mut self) {
+        self.process_events();
+    }
+
+    fn disconnect(&mut self) {
+        self.disconnect_internal();
+    }
+
+    fn peer_name(&self) -> Option<&str> {
+        self.peer_name.as_deref()
     }
 }
 
@@ -816,19 +1159,7 @@ impl LinkAdapter for FirebaseRelay {
     }
 
     fn disconnect(&mut self) {
-        if let Some(ref tx) = self.cmd_tx {
-            let _ = tx.send(RelayCommand::Shutdown);
-        }
-        self.shutdown_flag.store(true, Ordering::SeqCst);
-        self.state = LinkState::Disconnected;
-        self.cleanup();
-
-        if let Some(handle) = self.thread_handle.take() {
-            let _ = handle.join();
-        }
-
-        self.room_code = None;
-        self.peer_name = None;
+        self.disconnect_internal();
     }
 
     fn latency_ms(&self) -> Option<u32> {
@@ -842,7 +1173,7 @@ impl LinkAdapter for FirebaseRelay {
 
 impl Drop for FirebaseRelay {
     fn drop(&mut self) {
-        self.disconnect();
+        self.disconnect_internal();
     }
 }
 
@@ -1002,6 +1333,30 @@ fn run_relay_worker(
                     log::warn!("Failed to send byte: {}", e);
                 }
             }
+            Ok(RelayCommand::SendGbaData(gba_data)) => {
+                send_seq += 1;
+                let (msg_type, data, player_id) = match gba_data {
+                    GbaLinkData::Normal8(byte) => ("normal8".to_string(), byte as u32, 0),
+                    GbaLinkData::Normal32(word) => ("normal32".to_string(), word, 0),
+                    GbaLinkData::Multi { player_id, data } => {
+                        ("multi".to_string(), data as u32, player_id)
+                    }
+                };
+
+                let msg = GbaRelayMessage {
+                    seq: send_seq,
+                    msg_type,
+                    data,
+                    player_id,
+                    from: role.to_string(),
+                    timestamp: current_timestamp(),
+                };
+
+                let url = format!("{}/gba_messages/{}/{}.json", base_url, role, send_seq);
+                if let Err(e) = client.put(&url).send_json(&msg) {
+                    log::warn!("Failed to send GBA data: {}", e);
+                }
+            }
             Ok(RelayCommand::Shutdown) => {
                 log::info!("Received Shutdown command");
                 break;
@@ -1037,6 +1392,7 @@ fn run_relay_worker(
             }
 
             if connected {
+                // Check for incoming GBC messages
                 let url = format!(
                     "{}/messages/{}.json?orderBy=\"seq\"&startAt={}",
                     base_url,
@@ -1055,6 +1411,39 @@ fn run_relay_worker(
                             if msg.seq > recv_seq {
                                 recv_seq = msg.seq;
                                 let _ = event_tx.send(RelayEvent::ReceivedByte(msg.data));
+                            }
+                        }
+                    }
+                }
+
+                // Check for incoming GBA messages
+                let url = format!(
+                    "{}/gba_messages/{}.json?orderBy=\"seq\"&startAt={}",
+                    base_url,
+                    peer_role,
+                    recv_seq + 1
+                );
+
+                if let Ok(response) = client.get(&url).call() {
+                    if let Ok(Some(messages)) =
+                        response.into_json::<Option<HashMap<String, GbaRelayMessage>>>()
+                    {
+                        let mut sorted: Vec<_> = messages.values().collect();
+                        sorted.sort_by_key(|m| m.seq);
+
+                        for msg in sorted {
+                            if msg.seq > recv_seq {
+                                recv_seq = msg.seq;
+                                let gba_data = match msg.msg_type.as_str() {
+                                    "normal8" => GbaLinkData::Normal8(msg.data as u8),
+                                    "normal32" => GbaLinkData::Normal32(msg.data),
+                                    "multi" => GbaLinkData::Multi {
+                                        player_id: msg.player_id,
+                                        data: msg.data as u16,
+                                    },
+                                    _ => continue,
+                                };
+                                let _ = event_tx.send(RelayEvent::ReceivedGbaData(gba_data));
                             }
                         }
                     }
@@ -1099,7 +1488,7 @@ fn run_relay_worker(
 // JNI: Link Cable
 // ============================================================================
 
-/// Create a room for Link Cable, returns room code string
+/// Create a room for Link Cable, returns room code string (GBC and GBA)
 #[no_mangle]
 pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeCreateRoom<'local>(
     mut env: JNIEnv<'local>,
@@ -1133,12 +1522,19 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeCreateR
     let mut relay = FirebaseRelay::new();
     relay.set_player_name(&name);
 
-    // Get game hash from cartridge if loaded
-    if let Some(ref cart) = inner.emulator.cartridge {
-        relay.set_game_hash(cart.header.global_checksum as u32);
-        log::debug!("Game hash set to: {}", cart.header.global_checksum);
-    } else {
-        log::warn!("No cartridge loaded, game hash will be 0");
+    // Get game hash based on emulator type
+    match &inner.emulator {
+        ActiveEmulator::Gbc(emu) => {
+            if let Some(ref cart) = emu.cartridge {
+                relay.set_game_hash(cart.header.global_checksum as u32);
+                log::debug!("GBC game hash set to: {}", cart.header.global_checksum);
+            }
+        }
+        ActiveEmulator::Gba(emu) => {
+            let hash = emu.game_hash();
+            relay.set_game_hash(hash);
+            log::debug!("GBA game hash set to: {}", hash);
+        }
     }
 
     match relay.create_room() {
@@ -1162,7 +1558,7 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeCreateR
     }
 }
 
-/// Join a room for Link Cable
+/// Join a room for Link Cable (GBC and GBA)
 #[no_mangle]
 pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeJoinRoom<'local>(
     mut env: JNIEnv<'local>,
@@ -1204,11 +1600,19 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeJoinRoo
     let mut relay = FirebaseRelay::new();
     relay.set_player_name(&name);
 
-    if let Some(ref cart) = inner.emulator.cartridge {
-        relay.set_game_hash(cart.header.global_checksum as u32);
-        log::debug!("Game hash set to: {}", cart.header.global_checksum);
-    } else {
-        log::warn!("No cartridge loaded, game hash will be 0");
+    // Get game hash based on emulator type
+    match &inner.emulator {
+        ActiveEmulator::Gbc(emu) => {
+            if let Some(ref cart) = emu.cartridge {
+                relay.set_game_hash(cart.header.global_checksum as u32);
+                log::debug!("GBC game hash set to: {}", cart.header.global_checksum);
+            }
+        }
+        ActiveEmulator::Gba(emu) => {
+            let hash = emu.game_hash();
+            relay.set_game_hash(hash);
+            log::debug!("GBA game hash set to: {}", hash);
+        }
     }
 
     match relay.join_room(&code) {
@@ -1242,7 +1646,7 @@ pub extern "system" fn Java_com_insomniacpanda_gbcemu_EmulatorCore_nativeDisconn
     };
 
     if let Some(ref mut link) = inner.link {
-        link.disconnect();
+        link.disconnect_internal();
     }
     inner.link = None;
 }

@@ -14,6 +14,7 @@ import android.view.View
 /**
  * Touch input overlay with D-pad and buttons.
  * Also handles gamepad input via KeyEvents.
+ * Supports GBA L/R shoulder buttons when enabled.
  */
 class InputHandler @JvmOverloads constructor(
     context: Context,
@@ -23,6 +24,16 @@ class InputHandler @JvmOverloads constructor(
 
     var emulatorCore: EmulatorCore? = null
     var onMenuButtonClick: (() -> Unit)? = null
+
+    // Whether to show GBA L/R shoulder buttons
+    var showShoulderButtons: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                requestLayout()
+                invalidate()
+            }
+        }
 
     // Touch zones
     private var dpadRect = RectF()
@@ -35,6 +46,10 @@ class InputHandler @JvmOverloads constructor(
     private var buttonStartRect = RectF()
     private var buttonSelectRect = RectF()
     private var menuButtonRect = RectF()
+
+    // GBA shoulder buttons
+    private var buttonLRect = RectF()
+    private var buttonRRect = RectF()
 
     // Paint for drawing overlays
     private val overlayPaint = Paint().apply {
@@ -126,6 +141,27 @@ class InputHandler @JvmOverloads constructor(
             w - menuPadding,
             menuPadding + menuSize
         )
+
+        // GBA L/R shoulder buttons at the top
+        if (showShoulderButtons) {
+            val shoulderWidth = buttonSize * 2f
+            val shoulderHeight = buttonSize * 0.8f
+            val shoulderY = menuPadding
+
+            buttonLRect = RectF(
+                padding,
+                shoulderY,
+                padding + shoulderWidth,
+                shoulderY + shoulderHeight
+            )
+
+            buttonRRect = RectF(
+                w - menuPadding - menuSize - padding - shoulderWidth,
+                shoulderY,
+                w - menuPadding - menuSize - padding,
+                shoulderY + shoulderHeight
+            )
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -179,6 +215,17 @@ class InputHandler @JvmOverloads constructor(
         for (i in 1..3) {
             val lineY = menuButtonRect.top + lineSpacing * i + lineSpacing / 2
             canvas.drawRoundRect(lineLeft, lineY - lineHeight / 2, lineRight, lineY + lineHeight / 2, 2f, 2f, textPaint)
+        }
+
+        // Draw L/R shoulder buttons (GBA only)
+        if (showShoulderButtons) {
+            val paintL = if (EmulatorCore.BUTTON_L in pressedButtons) buttonPressedPaint else overlayPaint
+            canvas.drawRoundRect(buttonLRect, 10f, 10f, paintL)
+            canvas.drawText("L", buttonLRect.centerX(), buttonLRect.centerY() + textPaint.textSize / 4, textPaint)
+
+            val paintR = if (EmulatorCore.BUTTON_R in pressedButtons) buttonPressedPaint else overlayPaint
+            canvas.drawRoundRect(buttonRRect, 10f, 10f, paintR)
+            canvas.drawText("R", buttonRRect.centerX(), buttonRRect.centerY() + textPaint.textSize / 4, textPaint)
         }
     }
 
@@ -249,6 +296,12 @@ class InputHandler @JvmOverloads constructor(
         if (buttonStartRect.contains(x, y)) buttons.add(EmulatorCore.BUTTON_START)
         if (buttonSelectRect.contains(x, y)) buttons.add(EmulatorCore.BUTTON_SELECT)
 
+        // Check L/R shoulder buttons (GBA)
+        if (showShoulderButtons) {
+            if (buttonLRect.contains(x, y)) buttons.add(EmulatorCore.BUTTON_L)
+            if (buttonRRect.contains(x, y)) buttons.add(EmulatorCore.BUTTON_R)
+        }
+
         pointerButtons[pointerId] = buttons
         for (button in buttons) {
             pressButton(button)
@@ -276,6 +329,12 @@ class InputHandler @JvmOverloads constructor(
         if (buttonBRect.contains(x, y)) newButtons.add(EmulatorCore.BUTTON_B)
         if (buttonStartRect.contains(x, y)) newButtons.add(EmulatorCore.BUTTON_START)
         if (buttonSelectRect.contains(x, y)) newButtons.add(EmulatorCore.BUTTON_SELECT)
+
+        // Check L/R shoulder buttons (GBA)
+        if (showShoulderButtons) {
+            if (buttonLRect.contains(x, y)) newButtons.add(EmulatorCore.BUTTON_L)
+            if (buttonRRect.contains(x, y)) newButtons.add(EmulatorCore.BUTTON_R)
+        }
 
         // Release buttons no longer pressed
         for (button in oldButtons - newButtons) {
@@ -324,6 +383,8 @@ class InputHandler @JvmOverloads constructor(
             KeyEvent.KEYCODE_DPAD_DOWN -> EmulatorCore.BUTTON_DOWN
             KeyEvent.KEYCODE_DPAD_LEFT -> EmulatorCore.BUTTON_LEFT
             KeyEvent.KEYCODE_DPAD_RIGHT -> EmulatorCore.BUTTON_RIGHT
+            KeyEvent.KEYCODE_BUTTON_L1 -> EmulatorCore.BUTTON_L  // GBA L
+            KeyEvent.KEYCODE_BUTTON_R1 -> EmulatorCore.BUTTON_R  // GBA R
             else -> return false
         }
 

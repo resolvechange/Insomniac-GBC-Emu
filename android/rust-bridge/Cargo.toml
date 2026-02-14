@@ -8,6 +8,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 gbc-core = { path = "../../core" }
+gba-emu = { path = "../../gba" }
+emu-shared = { path = "../../shared" }
 jni = "0.21"
 android_logger = "0.14"
 log = "0.4"

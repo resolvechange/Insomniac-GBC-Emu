@@ -1,5 +1,6 @@
 //! Library manager for handling ROM storage, imports, and save file associations.
 
+use emu_shared::detect_game_type;
 use gbc_core::cartridge::Cartridge;
 use gbc_core::library::{GameLibrary, LibraryEntry};
 use std::fs;
@@ -90,9 +91,6 @@ impl LibraryManager {
         // Read the ROM file
         let rom_data = fs::read(path).map_err(|e| format!("Failed to read ROM: {}", e))?;
 
-        // Parse the cartridge to get metadata
-        let cart = Cartridge::from_bytes(rom_data.clone())?;
-
         // Get the original filename
         let filename = path
             .file_name()
@@ -100,8 +98,14 @@ impl LibraryManager {
             .unwrap_or("unknown.gb")
             .to_string();
 
-        // Create library entry
-        let entry = LibraryEntry::from_cartridge(&cart, &rom_data, &filename);
+        // Detect game type and create appropriate library entry
+        let game_type = detect_game_type(&rom_data);
+        let entry = if game_type == emu_shared::GameType::GameBoyAdvance {
+            LibraryEntry::from_gba_rom(&rom_data, &filename)
+        } else {
+            let cart = Cartridge::from_bytes(rom_data.clone())?;
+            LibraryEntry::from_cartridge(&cart, &rom_data, &filename)
+        };
 
         // Check for duplicate
         if self.library.find_by_id(&entry.id).is_some() {
@@ -135,11 +139,14 @@ impl LibraryManager {
             return Ok(entry.clone());
         }
 
-        // Parse the cartridge
-        let cart = Cartridge::from_bytes(rom_data.to_vec())?;
-
-        // Create library entry
-        let entry = LibraryEntry::from_cartridge(&cart, rom_data, filename);
+        // Detect game type and create appropriate library entry
+        let game_type = detect_game_type(rom_data);
+        let entry = if game_type == emu_shared::GameType::GameBoyAdvance {
+            LibraryEntry::from_gba_rom(rom_data, filename)
+        } else {
+            let cart = Cartridge::from_bytes(rom_data.to_vec())?;
+            LibraryEntry::from_cartridge(&cart, rom_data, filename)
+        };
 
         // Copy ROM to library storage
         let rom_path = self.roms_dir.join(entry.rom_filename());

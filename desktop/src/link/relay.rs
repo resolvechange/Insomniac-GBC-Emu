@@ -2,6 +2,8 @@
 //!
 //! Uses Firebase Realtime Database as a relay server for link cable connections.
 //! This allows connections through firewalls without any user configuration.
+//!
+//! Supports both GBC (8-bit bytes) and GBA (8/32-bit normal, 16-bit multiplayer).
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +15,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 use gbc_core::link::{LinkAdapter, LinkState};
+use gba_emu::{GbaLinkAdapter, GbaLinkData};
 
 /// Firebase configuration
 #[derive(Clone, Debug)]
@@ -75,7 +78,7 @@ struct RoomData {
     last_activity: u64,
 }
 
-/// Message in the relay queue
+/// Message in the relay queue (GBC format)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RelayMessage {
     /// Sequence number
@@ -88,12 +91,32 @@ struct RelayMessage {
     timestamp: u64,
 }
 
+/// GBA-specific message in the relay queue
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GbaRelayMessage {
+    /// Sequence number
+    seq: u32,
+    /// Message type: "normal8", "normal32", "multi"
+    msg_type: String,
+    /// Data as u32 (interpreted based on msg_type)
+    data: u32,
+    /// Player ID for multiplayer mode
+    #[serde(default)]
+    player_id: u8,
+    /// Sender ("host" or "guest")
+    from: String,
+    /// Timestamp
+    timestamp: u64,
+}
+
 /// Commands sent to the relay worker thread
 #[derive(Debug)]
 #[allow(dead_code)]
 enum RelayCommand {
-    /// Send a byte to the peer
+    /// Send a byte to the peer (GBC)
     SendByte(u8),
+    /// Send GBA data to the peer
+    SendGbaData(GbaLinkData),
     /// Send a ping
     Ping,
     /// Disconnect
@@ -111,8 +134,10 @@ enum RelayEvent {
     Joined { peer_name: String },
     /// Peer joined our room
     PeerJoined { peer_name: String },
-    /// Received a byte from peer
+    /// Received a byte from peer (GBC)
     ReceivedByte(u8),
+    /// Received GBA data from peer
+    ReceivedGbaData(GbaLinkData),
     /// Peer disconnected
     PeerDisconnected,
     /// Error occurred
@@ -122,6 +147,8 @@ enum RelayEvent {
 }
 
 /// Firebase Relay Link Adapter
+///
+/// Supports both GBC (LinkAdapter) and GBA (GbaLinkAdapter) protocols.
 pub struct FirebaseRelay {
     /// Firebase configuration
     config: FirebaseConfig,
@@ -145,14 +172,18 @@ pub struct FirebaseRelay {
     thread_handle: Option<JoinHandle<()>>,
     /// Shutdown flag
     shutdown_flag: Arc<AtomicBool>,
-    /// Incoming bytes queue
+    /// Incoming bytes queue (GBC)
     incoming_bytes: Vec<u8>,
+    /// Incoming GBA data queue
+    incoming_gba_data: Vec<GbaLinkData>,
     /// Transfer pending flag
     transfer_pending: bool,
     /// Current latency
     latency_ms: Option<u32>,
     /// Last error message
     last_error: Option<String>,
+    /// Assigned player ID for GBA multiplayer (0 = host/parent)
+    gba_player_id: u8,
 }
 
 impl Default for FirebaseRelay {
@@ -177,9 +208,11 @@ impl FirebaseRelay {
             thread_handle: None,
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             incoming_bytes: Vec::new(),
+            incoming_gba_data: Vec::new(),
             transfer_pending: false,
             latency_ms: None,
             last_error: None,
+            gba_player_id: 0,
         }
     }
 
@@ -244,7 +277,7 @@ impl FirebaseRelay {
 
         // Auto-clear error state
         if self.state == LinkState::Error {
-            self.disconnect();
+            self.disconnect_internal();
         }
 
         if self.state != LinkState::Disconnected {
@@ -275,7 +308,7 @@ impl FirebaseRelay {
 
         // Auto-clear error state
         if self.state == LinkState::Error {
-            self.disconnect();
+            self.disconnect_internal();
         }
 
         if self.state != LinkState::Disconnected {
@@ -350,11 +383,15 @@ impl FirebaseRelay {
             match event {
                 RelayEvent::RoomCreated(code) => {
                     self.room_code = Some(code);
+                    // Host is always player 0 in GBA multiplayer
+                    self.gba_player_id = 0;
                     // Still waiting for peer
                 }
                 RelayEvent::Joined { peer_name } => {
                     self.state = LinkState::Connected;
                     self.peer_name = Some(peer_name);
+                    // Guest is player 1 in GBA multiplayer (for 2-player)
+                    self.gba_player_id = 1;
                 }
                 RelayEvent::PeerJoined { peer_name } => {
                     self.state = LinkState::Connected;
@@ -362,6 +399,10 @@ impl FirebaseRelay {
                 }
                 RelayEvent::ReceivedByte(byte) => {
                     self.incoming_bytes.push(byte);
+                    self.transfer_pending = false;
+                }
+                RelayEvent::ReceivedGbaData(data) => {
+                    self.incoming_gba_data.push(data);
                     self.transfer_pending = false;
                 }
                 RelayEvent::PeerDisconnected => {
@@ -387,7 +428,25 @@ impl FirebaseRelay {
         self.cmd_tx = None;
         self.event_rx = None;
         self.incoming_bytes.clear();
+        self.incoming_gba_data.clear();
         self.transfer_pending = false;
+    }
+
+    /// Internal disconnect implementation (avoids trait ambiguity)
+    fn disconnect_internal(&mut self) {
+        if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.send(RelayCommand::Shutdown);
+        }
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        self.state = LinkState::Disconnected;
+        self.cleanup();
+
+        if let Some(handle) = self.thread_handle.take() {
+            let _ = handle.join();
+        }
+
+        self.room_code = None;
+        self.peer_name = None;
     }
 }
 
@@ -420,19 +479,7 @@ impl LinkAdapter for FirebaseRelay {
     }
 
     fn disconnect(&mut self) {
-        if let Some(ref tx) = self.cmd_tx {
-            let _ = tx.send(RelayCommand::Shutdown);
-        }
-        self.shutdown_flag.store(true, Ordering::SeqCst);
-        self.state = LinkState::Disconnected;
-        self.cleanup();
-
-        if let Some(handle) = self.thread_handle.take() {
-            let _ = handle.join();
-        }
-
-        self.room_code = None;
-        self.peer_name = None;
+        self.disconnect_internal();
     }
 
     fn latency_ms(&self) -> Option<u32> {
@@ -446,7 +493,50 @@ impl LinkAdapter for FirebaseRelay {
 
 impl Drop for FirebaseRelay {
     fn drop(&mut self) {
-        self.disconnect();
+        self.disconnect_internal();
+    }
+}
+
+/// GBA Link Adapter implementation
+impl GbaLinkAdapter for FirebaseRelay {
+    fn is_connected(&self) -> bool {
+        self.state == LinkState::Connected
+    }
+
+    fn is_parent(&self) -> bool {
+        self.is_host
+    }
+
+    fn get_player_id(&self) -> u8 {
+        self.gba_player_id
+    }
+
+    fn poll_data(&mut self) -> Option<GbaLinkData> {
+        if self.incoming_gba_data.is_empty() {
+            None
+        } else {
+            Some(self.incoming_gba_data.remove(0))
+        }
+    }
+
+    fn send_data(&mut self, data: GbaLinkData) {
+        if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.send(RelayCommand::SendGbaData(data));
+            self.transfer_pending = true;
+        }
+    }
+
+    fn tick(&mut self) {
+        self.process_events();
+    }
+
+    fn disconnect(&mut self) {
+        // Use the common disconnect_internal implementation
+        self.disconnect_internal();
+    }
+
+    fn peer_name(&self) -> Option<&str> {
+        self.peer_name.as_deref()
     }
 }
 
@@ -573,6 +663,30 @@ fn run_relay_worker(
                     log::warn!("Failed to send byte: {}", e);
                 }
             }
+            Ok(RelayCommand::SendGbaData(gba_data)) => {
+                send_seq += 1;
+                let (msg_type, data, player_id) = match gba_data {
+                    GbaLinkData::Normal8(byte) => ("normal8".to_string(), byte as u32, 0),
+                    GbaLinkData::Normal32(word) => ("normal32".to_string(), word, 0),
+                    GbaLinkData::Multi { player_id, data } => {
+                        ("multi".to_string(), data as u32, player_id)
+                    }
+                };
+
+                let msg = GbaRelayMessage {
+                    seq: send_seq,
+                    msg_type,
+                    data,
+                    player_id,
+                    from: role.to_string(),
+                    timestamp: current_timestamp(),
+                };
+
+                let url = format!("{}/gba_messages/{}/{}.json", base_url, role, send_seq);
+                if let Err(e) = client.put(&url).send_json(&msg) {
+                    log::warn!("Failed to send GBA data: {}", e);
+                }
+            }
             Ok(RelayCommand::Ping) => {
                 // Ping is handled via heartbeat
             }
@@ -604,7 +718,7 @@ fn run_relay_worker(
                 }
             }
 
-            // Check for incoming messages
+            // Check for incoming messages (GBC)
             if connected {
                 let url = format!("{}/messages/{}.json?orderBy=\"seq\"&startAt={}",
                     base_url, peer_role, recv_seq + 1);
@@ -618,6 +732,33 @@ fn run_relay_worker(
                             if msg.seq > recv_seq {
                                 recv_seq = msg.seq;
                                 let _ = event_tx.send(RelayEvent::ReceivedByte(msg.data));
+                            }
+                        }
+                    }
+                }
+
+                // Check for incoming GBA messages
+                let url = format!("{}/gba_messages/{}.json?orderBy=\"seq\"&startAt={}",
+                    base_url, peer_role, recv_seq + 1);
+
+                if let Ok(response) = client.get(&url).call() {
+                    if let Ok(Some(messages)) = response.into_json::<Option<std::collections::HashMap<String, GbaRelayMessage>>>() {
+                        let mut sorted: Vec<_> = messages.values().collect();
+                        sorted.sort_by_key(|m| m.seq);
+
+                        for msg in sorted {
+                            if msg.seq > recv_seq {
+                                recv_seq = msg.seq;
+                                let gba_data = match msg.msg_type.as_str() {
+                                    "normal8" => GbaLinkData::Normal8(msg.data as u8),
+                                    "normal32" => GbaLinkData::Normal32(msg.data),
+                                    "multi" => GbaLinkData::Multi {
+                                        player_id: msg.player_id,
+                                        data: msg.data as u16,
+                                    },
+                                    _ => continue,
+                                };
+                                let _ = event_tx.send(RelayEvent::ReceivedGbaData(gba_data));
                             }
                         }
                     }

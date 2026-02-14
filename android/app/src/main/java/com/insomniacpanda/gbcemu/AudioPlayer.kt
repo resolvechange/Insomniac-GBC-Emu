@@ -23,6 +23,9 @@ class AudioPlayer(private val emulatorCore: EmulatorCore) {
     private var audioThread: Thread? = null
     private val isRunning = AtomicBoolean(false)
 
+    @Volatile
+    var volume: Float = 1.0f
+
     // Buffer for audio samples (interleaved stereo float)
     private val sampleBuffer = FloatArray(BUFFER_SIZE * 2)
 
@@ -114,6 +117,12 @@ class AudioPlayer(private val emulatorCore: EmulatorCore) {
             if (samplePairs > 0) {
                 // Write interleaved stereo samples
                 val samplesToWrite = samplePairs * 2
+                val vol = volume
+                if (vol < 1.0f) {
+                    for (i in 0 until samplesToWrite) {
+                        sampleBuffer[i] *= vol
+                    }
+                }
                 track.write(sampleBuffer, 0, samplesToWrite, AudioTrack.WRITE_BLOCKING)
             } else {
                 // No samples available, sleep briefly

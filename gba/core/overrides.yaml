@@ -8,6 +8,22 @@
 - code: AZJE
   name: Dragon Ball Z - Supersonic Warriors (USA)
 
+- code: AXVE
+  name: Pokemon - Ruby Version (USA)
+  rtc: true
+
+- code: AXVP
+  name: Pokemon - Ruby Version (Europe)
+  rtc: true
+
+- code: AXPE
+  name: Pokemon - Sapphire Version (USA)
+  rtc: true
+
+- code: AXPP
+  name: Pokemon - Sapphire Version (Europe)
+  rtc: true
+
 - code: BPEE
   name: Pokemon - Emerald Version (USA, Europe)
   rtc: true

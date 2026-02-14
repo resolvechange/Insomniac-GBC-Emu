@@ -18,8 +18,12 @@ pub trait Mbc: Send {
     fn get_ram(&self) -> &[u8];
     /// Load external RAM from battery save
     fn load_ram(&mut self, data: &[u8]);
-    /// Tick RTC if applicable (called once per second)
+    /// Tick RTC if applicable (no-op for wall-clock based RTCs)
     fn tick_rtc(&mut self) {}
+    /// Get save data including RTC state if applicable
+    fn get_save_data(&self) -> Vec<u8> { self.get_ram().to_vec() }
+    /// Load save data including RTC state if applicable
+    fn load_save_data(&mut self, data: &[u8]) { self.load_ram(data); }
     /// Serialize state for save states
     fn save_state(&self) -> MbcState;
     /// Restore state
@@ -52,6 +56,7 @@ pub enum MbcState {
         rtc_h: u8,
         rtc_dl: u8,
         rtc_dh: u8,
+        rtc_base_timestamp: u64,
     },
     Mbc5 {
         rom_bank: u16,

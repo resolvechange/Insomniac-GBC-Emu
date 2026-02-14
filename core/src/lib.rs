@@ -69,18 +69,18 @@ impl Emulator {
         Ok(())
     }
 
-    /// Load battery save (external RAM)
+    /// Load battery save (external RAM + RTC state if applicable)
     pub fn load_save(&mut self, data: &[u8]) {
         if let Some(ref mut mbc) = self.bus.mbc {
-            mbc.load_ram(data);
+            mbc.load_save_data(data);
         }
     }
 
-    /// Get battery save data
+    /// Get battery save data (external RAM + RTC state if applicable)
     pub fn save_data(&self) -> Option<Vec<u8>> {
         self.bus.mbc.as_ref().and_then(|mbc| {
             if mbc.has_battery() {
-                Some(mbc.get_ram().to_vec())
+                Some(mbc.get_save_data())
             } else {
                 None
             }
